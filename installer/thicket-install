@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Thicket-OS installer: one screen of questions, then it wipes the chosen disk, copies the arcade system that's
+# on this ISO onto it (no internet needed), writes the machine's settings, and reboots into the arcade.
+#
+# Unattended (no questions): kernel options thicket.install=auto thicket.disk=/dev/sda [thicket.server=HOST[:PORT]
+# thicket.fingerprint=FP thicket.lan=ADDR thicket.siteshare=1 thicket.after=reboot|poweroff], or a disk labelled
+# THICKET-AUTO holding install.env with DISK=, SERVER=, FINGERPRINT=, LAN=, SITE_SHARE=, AFTER=,
+# WIFI_SSID=, WIFI_PSK= and AUTHORIZED_KEYS= (one line of keys, separated by "|").
+set -uo pipefail
+# The ISO logs in as "nixos" (passwordless sudo): partitioning and nixos-install need root
+[ "$(id -u)" = 0 ] || exec sudo env PATH="$PATH" "$0" "$@"
+SYSTEM=@system@          # the arcade system's store path, on this ISO
+TITLE="Thicket-OS @version@"
+LOG=/tmp/thicket-install.log
+
+DISK="" SERVER="" FINGERPRINT="" LAN="" SITE_SHARE=false AFTER=reboot WIFI_SSID="" WIFI_PSK="" AUTHORIZED_KEYS="" AUTO=0
+
+# also on the serial port (tests and headless installs read it there)
+serial() { [ -w /dev/ttyS0 ] && echo "$*" > /dev/ttyS0 2>/dev/null || true; }
+say() { echo "==> $*" | tee -a "$LOG"; serial "thicket-install: $*"; }
+fail() {
+	echo "error: $*" | tee -a "$LOG" >&2
+	serial "THICKET-OS INSTALL FAILED: $*"
+	if [ "$AUTO" = 1 ]; then
+		# unattended: the reason stays on the screen, then the machine powers off (nothing is left waiting)
+		echo; echo "The install stopped: $*"; echo "Details: $LOG. Powering off in 2 minutes."
+		sleep 120; systemctl poweroff
+	else
+		dialog --title "$TITLE" --msgbox "The install stopped:\n\n$*\n\nDetails: $LOG" 12 70
+	fi
+	exit 1
+}
+
+# --- unattended settings -------------------------------------------------------------------------------
+for a in $(cat /proc/cmdline); do
+	case $a in
+		thicket.install=auto) AUTO=1 ;;
+		thicket.disk=*) DISK=${a#*=} ;;
+		thicket.server=*) SERVER=${a#*=} ;;
+		thicket.fingerprint=*) FINGERPRINT=${a#*=} ;;
+		thicket.lan=*) LAN=${a#*=} ;;
+		thicket.siteshare=1) SITE_SHARE=true ;;
+		thicket.after=*) AFTER=${a#*=} ;;
+	esac
+done
+if [ -e /dev/disk/by-label/THICKET-AUTO ]; then
+	AUTO=1  # set first, so an error here doesn't wait on a dialog
+	mkdir -p /run/thicket-auto
+	mount -o ro /dev/disk/by-label/THICKET-AUTO /run/thicket-auto 2>>"$LOG" || fail "Can't read the THICKET-AUTO disk"
+	[ -f /run/thicket-auto/install.env ] || fail "The THICKET-AUTO disk has no install.env"
+	if [ -f /run/thicket-auto/install.env ]; then
+		while IFS= read -r line || [ -n "$line" ]; do
+			case $line in
+				DISK=*) DISK=${line#*=} ;; SERVER=*) SERVER=${line#*=} ;; FINGERPRINT=*) FINGERPRINT=${line#*=} ;;
+				LAN=*) LAN=${line#*=} ;; SITE_SHARE=*) SITE_SHARE=${line#*=} ;; AFTER=*) AFTER=${line#*=} ;;
+				WIFI_SSID=*) WIFI_SSID=${line#*=} ;; WIFI_PSK=*) WIFI_PSK=${line#*=} ;;
+				AUTHORIZED_KEYS=*) AUTHORIZED_KEYS=${line#*=} ;;
+			esac
+		done < /run/thicket-auto/install.env
+	fi
+fi
+
+# --- the disks ---------------------------------------------------------------------------------------------
+# Every whole disk except the one this installer runs from (and the THICKET-AUTO one)
+boot_disk() { local s; s=$(findmnt -no SOURCE /iso 2>/dev/null || true); [ -n "$s" ] && lsblk -no PKNAME "$s" 2>/dev/null | head -1; }
+auto_disk() { [ -e /dev/disk/by-label/THICKET-AUTO ] && lsblk -no PKNAME "$(readlink -f /dev/disk/by-label/THICKET-AUTO)" | head -1; }
+disks() {
+	local skip1 skip2; skip1=$(boot_disk || true); skip2=$(auto_disk || true)
+	lsblk -dnpo NAME,SIZE,TYPE,RO,MODEL | awk -v a="/dev/$skip1" -v b="/dev/$skip2" \
+		'$3 == "disk" && $4 == 0 && $1 != a && $1 != b && $1 !~ /^\/dev\/(loop|sr|zram)/ { name = $1; size = $2; $1 = $2 = $3 = $4 = ""; sub(/^ +/, ""); print name, size, ($0 == "" ? "disk" : $0) }'
+}
+
+valid_fp() { [[ $1 =~ ^[0-9a-fA-F]{64}$ ]]; }
+valid_host() { [[ $1 =~ ^[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]]; }
+valid_lan() { [ -z "$1" ] || [[ $1 =~ ^[A-Za-z0-9.-]+$ ]]; }
+
+# --- questions -------------------------------------------------------------------------------------------
+if [ "$AUTO" = 0 ]; then
+	mapfile -t list < <(disks)
+	[ ${#list[@]} -gt 0 ] || fail "No disk to install on was found."
+	items=()
+	for l in "${list[@]}"; do read -r n s m <<<"$l"; items+=("$n" "$s  $m"); done
+	DISK=$(dialog --stdout --title "$TITLE" --menu "Install the Thicket arcade on which disk?\nEverything on it will be erased." 18 72 8 "${items[@]}") || exit 1
+	dialog --title "$TITLE" --defaultno --yesno "Erase $DISK and install Thicket-OS on it?\n\nEverything on $DISK will be lost." 9 60 || exit 1
+
+	if dialog --title "$TITLE" --defaultno --yesno "Will this machine use Wi-Fi?\n\n(Choose No for a network cable.)" 9 60; then
+		WIFI_SSID=$(dialog --stdout --title "$TITLE" --inputbox "Wi-Fi network name:" 8 60) || exit 1
+		WIFI_PSK=$(dialog --stdout --title "$TITLE" --insecure --passwordbox "Wi-Fi password:" 8 60) || exit 1
+	fi
+
+	while :; do
+		SERVER=$(dialog --stdout --title "$TITLE" --inputbox "Your server's address (host or host:port).\n\nLeave it empty to use Rhema Games' network." 11 70 "$SERVER") || exit 1
+		[ -z "$SERVER" ] && break
+		valid_host "$SERVER" || { dialog --title "$TITLE" --msgbox "That isn't a host name or address." 7 50; continue; }
+		FINGERPRINT=$(dialog --stdout --title "$TITLE" --inputbox "Your server's fingerprint (64 characters, printed when the server was installed):" 10 76 "$FINGERPRINT") || exit 1
+		valid_fp "$FINGERPRINT" && break
+		dialog --title "$TITLE" --msgbox "A fingerprint is 64 characters, 0-9 and a-f." 7 60
+	done
+else
+	say "unattended install"
+	[ -n "$DISK" ] || DISK=$(disks | head -1 | cut -d' ' -f1)
+fi
+
+[ -b "$DISK" ] || fail "$DISK isn't a disk"
+[ -z "$SERVER" ] || valid_host "$SERVER" || fail "thicket.server: $SERVER isn't a host"
+[ -z "$SERVER" ] || valid_fp "$FINGERPRINT" || fail "A server needs its fingerprint (64 hex digits)"
+valid_lan "$LAN" || fail "LAN: $LAN isn't a host"
+case $SITE_SHARE in true|false|1|0) ;; *) fail "SITE_SHARE must be true or false" ;; esac
+[ "$SITE_SHARE" = 1 ] && SITE_SHARE=true; [ "$SITE_SHARE" = 0 ] && SITE_SHARE=false
+SERVER_PORT=63000
+if [[ $SERVER =~ ^(.+):([0-9]+)$ ]]; then SERVER=${BASH_REMATCH[1]}; SERVER_PORT=${BASH_REMATCH[2]}; fi
+
+# --- install -----------------------------------------------------------------------------------------------
+progress() { [ "$AUTO" = 1 ] && say "$2" || dialog --title "$TITLE" --infobox "$2" 5 60; }
+{
+	progress 10 "Partitioning $DISK ..."
+	umount -R /mnt 2>/dev/null || true
+	wipefs -af "$DISK" && sgdisk --zap-all "$DISK" \
+		&& sgdisk -n1:1MiB:+512MiB -t1:EF00 -c1:THICKET-ESP -n2:0:0 -t2:8300 -c2:thicket-root "$DISK" \
+		&& partprobe "$DISK" && udevadm settle || fail "Partitioning $DISK failed"
+	part() { lsblk -lnpo NAME,TYPE "$DISK" | awk '$2 == "part" { print $1 }' | sed -n "$1p"; }
+	ESP=$(part 1); ROOT=$(part 2)
+	mkfs.vfat -F 32 -n THICKET-ESP "$ESP" && mkfs.ext4 -F -q -L thicket-root "$ROOT" || fail "Formatting failed"
+	udevadm settle
+	mount "$ROOT" /mnt && mkdir -p /mnt/boot && mount -o umask=0077 "$ESP" /mnt/boot || fail "Mounting failed"
+
+	progress 30 "Copying the arcade system (a few minutes) ..."
+	nixos-install --system "$SYSTEM" --no-root-passwd --no-channel-copy >>"$LOG" 2>&1 || fail "nixos-install failed"
+
+	progress 90 "Writing this machine's settings ..."
+	install -d -m 0750 /mnt/etc/thicket-os
+	cat > /mnt/etc/thicket-os/settings.env <<EOF
+# This arcade's own settings, read by thicket-service at each start (Thicket-OS keeps them across updates).
+SERVER_HOST=$SERVER
+SERVER_PORT=$SERVER_PORT
+SERVER_FINGERPRINT=$FINGERPRINT
+SERVER_HOST_LAN=$LAN
+SITE_SHARE=$SITE_SHARE
+EOF
+	: > /mnt/etc/thicket-os/authorized_keys
+	[ -z "$AUTHORIZED_KEYS" ] || tr '|' '\n' <<<"$AUTHORIZED_KEYS" > /mnt/etc/thicket-os/authorized_keys
+	chmod 0640 /mnt/etc/thicket-os/settings.env; chmod 0644 /mnt/etc/thicket-os/authorized_keys
+	nixos-enter --root /mnt -c 'chown root:thicket /etc/thicket-os /etc/thicket-os/settings.env' >>"$LOG" 2>&1 \
+		|| fail "Setting the settings' owner failed"
+	if [ -n "$WIFI_SSID" ]; then
+		install -d -m 0700 /mnt/etc/NetworkManager/system-connections
+		cat > /mnt/etc/NetworkManager/system-connections/wifi.nmconnection <<EOF
+[connection]
+id=$WIFI_SSID
+type=wifi
+autoconnect=true
+
+[wifi]
+ssid=$WIFI_SSID
+mode=infrastructure
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk=$WIFI_PSK
+
+[ipv4]
+method=auto
+
+[ipv6]
+method=auto
+EOF
+		chmod 0600 /mnt/etc/NetworkManager/system-connections/wifi.nmconnection
+	fi
+	cp "$LOG" /mnt/etc/thicket-os/install.log 2>/dev/null || true
+	sync; umount -R /mnt
+} 2>>"$LOG"
+
+say "installed on $DISK"
+serial "THICKET-OS INSTALL DONE"
+if [ "$AUTO" = 1 ]; then
+	[ "$AFTER" = poweroff ] && systemctl poweroff || systemctl reboot
+else
+	dialog --title "$TITLE" --msgbox "Thicket-OS is installed.\n\nRemove the USB stick, then press Enter to restart into the arcade." 9 60
+	systemctl reboot
+fi
