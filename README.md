@@ -82,3 +82,7 @@ network in it). `ci.sh` uses `path:.` so Nix sees them. At a release, set each v
 
 Thicket-Service's VM suite (`tests/vm`, scenario 36) boots this ISO, installs unattended, and checks the arcade
 links to a test server and can be claimed.
+
+## License
+
+GPL-3.0 (see `LICENSE`), like Thicket and Thicket-Service.
