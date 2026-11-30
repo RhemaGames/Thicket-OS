@@ -1,0 +1,3 @@
+# local tarballs used instead of the released ones (ci.sh, tests); see README
+/local/
+/result*

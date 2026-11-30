@@ -1,0 +1,31 @@
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  flake-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Published tarballs?
+        id: src
+        run: |
+          if jq -e '[.[] | .sha256] | all(. != "")' sources.json >/dev/null; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::sources.json lists tarballs that aren't published yet; nothing to build"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Enable KVM
+        if: steps.src.outputs.ready == 'true'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: cachix/install-nix-action@v31
+        if: steps.src.outputs.ready == 'true'
+        with:
+          extra_nix_config: system-features = kvm nixos-test benchmark big-parallel
+      - name: nix flake check
+        if: steps.src.outputs.ready == 'true'
+        run: nix flake check -L
