@@ -80,6 +80,17 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("grep -qx 'SERVER_HOST=\"10.0.2.98\"' /run/thicket/thicket.config.s", timeout=60)
         r = ask("srv3", "SERVER_HOST=10.0.2.97\\nSERVER_FINGERPRINT=\\n")
         assert r == "error: a server needs its fingerprint", r
+    with subtest("requests in quick succession are all answered (227)"):
+        # 8 requests, each sent as soon as the last is answered, so each is its own start: well past systemd's
+        # default 5 starts in 10 s. Without 227 the helper stops answering (start-limit-hit).
+        machine.succeed("runuser -u arcade -- timeout 60 sh -c 'for i in 0 1 2 3 4 5 6 7; do printf \"DISPLAY_ROTATION=sideways\\\\n\" > /var/lib/thicket-os/requests/quick$i.req; until [ -f /var/lib/thicket-os/results/quick$i.result ]; do sleep 0.05; done; done'")
+        for i in range(8):
+            r = machine.succeed(f"cat /var/lib/thicket-os/results/quick{i}.result").strip()
+            assert r.startswith("error: DISPLAY_ROTATION"), r
+        machine.succeed("systemctl is-active thicket-os-settings.path")
+        r = ask("quick8", "DISPLAY_ROTATION=right\\n")
+        assert r == "ok", r
+        machine.succeed("grep -qx 'DISPLAY_ROTATION=right' /etc/thicket-os/settings.env")
     with subtest("a request that's a link is dropped unread"):
         machine.succeed("runuser -u arcade -- ln -s /etc/shadow /var/lib/thicket-os/requests/link.req")
         machine.wait_until_succeeds("test ! -e /var/lib/thicket-os/requests/link.req", timeout=30)

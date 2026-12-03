@@ -159,6 +159,10 @@ in
     };
     systemd.services.thicket-os-settings = {
       description = "Thicket-OS settings requests from the arcade app";
+      # No start limit: a few requests in a row (setup sends the screen, server and Wi-Fi) would otherwise hit
+      # systemd's 5 starts in 10 s, and the path unit would stop watching until a reboot (227). Each run answers
+      # every request waiting, so starts can't pile up.
+      unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = { Type = "oneshot"; ExecStart = helper; };
     };
   };
