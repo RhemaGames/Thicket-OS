@@ -7,7 +7,9 @@
 # an install.env (below) in a THICKET-AUTO folder.
 #
 # A THICKET-AUTO folder is a partition labelled THICKET-AUTO, or a folder named THICKET-AUTO (any letter case) at the
-# top of any partition on removable or USB media (not this installer's own stick). It may hold:
+# top of any partition on removable or USB media, or one folder down (not this installer's own stick; FAT, exFAT,
+# NTFS, ext4 ...). If none is found, an interactive install lets you pick the drive it's on, or type its path (234).
+# It may hold:
 #   install.env        DISK=, SERVER=, FINGERPRINT=, LAN=, SITE_SHARE=, AFTER=, WIFI_SSID=, WIFI_PSK=,
 #                      DISPLAY_ROTATION=, AUTHORIZED_KEYS= (one line of keys, separated by "|"),
 #                      AUTHORIZED_KEYS_GITHUB= (GitHub user names, separated by ","), CLAIM_CODE=
@@ -69,44 +71,110 @@ media_parts() {
 		echo "$name"
 	done
 }
-# Mounts each read-only under /run/thicket-media and prints "device|folder" for every THICKET-AUTO folder found.
-find_auto_dirs() {
-	local n=0 p m d
-	for p in $(media_parts | sort -u); do
-		m=/run/thicket-media/$n; n=$((n + 1))
-		mkdir -p "$m"
-		mount -o ro "$p" "$m" 2>>"$LOG" || { rmdir "$m"; continue; }
-		[ "$(lsblk -no LABEL "$p" 2>/dev/null)" = THICKET-AUTO ] && echo "$p|$m"
-		for d in "$m"/*; do
-			[ -d "$d" ] && [ "$(basename "$d" | tr a-z A-Z)" = THICKET-AUTO ] && echo "$p|$d"
-		done
+# Mounts DEV read-only on DIR (NTFS through the kernel's ntfs3; exFAT and the rest as they are).
+mount_ro() {
+	local fs; fs=$(lsblk -no FSTYPE "$1" 2>/dev/null | head -1)
+	mkdir -p "$2"
+	if [ "$fs" = ntfs ]; then mount -t ntfs3 -o ro "$1" "$2" 2>>"$LOG" || mount -o ro "$1" "$2" 2>>"$LOG"
+	else mount -o ro "$1" "$2" 2>>"$LOG"; fi || { rmdir "$2" 2>/dev/null; return 1; }
+}
+# Where DEV is mounted: mounted read-only under /run/thicket-media/<name> if it isn't yet.
+mounted_at() {
+	local m; m=$(findmnt -no TARGET "$1" 2>/dev/null | head -1)
+	if [ -z "$m" ]; then m=/run/thicket-media/$(basename "$1"); mount_ro "$1" "$m" || return 1; fi
+	echo "$m"
+}
+# "DEV|folder" for each THICKET-AUTO folder on DEV: the partition itself if it's labelled so, or a folder of that
+# name (any letter case) at its top or one folder down (234).
+auto_dirs_on() {
+	local m d
+	m=$(mounted_at "$1") || return 0
+	[ "$(lsblk -no LABEL "$1" 2>/dev/null)" = THICKET-AUTO ] && echo "$1|$m"
+	for d in "$m"/* "$m"/*/*; do
+		[ -d "$d" ] && [ "$(basename "$d" | tr a-z A-Z)" = THICKET-AUTO ] && echo "$1|$d"
 	done
 }
-mapfile -t autos < <(find_auto_dirs)
-if [ ${#autos[@]} -gt 0 ]; then
+find_auto_dirs() { local p; for p in $(media_parts | sort -u); do auto_dirs_on "$p"; done; }
+# Every filesystem on any disk but this installer's: "name size fstype label", for picking the folder's drive by hand.
+all_parts() {
+	local skip; skip=/dev/$(boot_disk || true)
+	lsblk -lnpo NAME,TYPE,FSTYPE,PKNAME,SIZE,LABEL | awk -v s="$skip" '$3 != "" && ($2 == "part" || $2 == "disk") && $1 != s && $4 != s && $1 !~ /^\/dev\/(loop|sr|zram)/ {
+		label = ""; for (i = 6; i <= NF; i++) label = label (i > 6 ? " " : "") $i; print $1, $5, $3, label }'
+}
+# Uses the folders in autos: the first with an install.env (they must agree), else the first.
+take_autos() {
+	[ ${#autos[@]} -gt 0 ] || return 0
 	AUTODIR=${autos[0]#*|}
-	envs=(); for a in "${autos[@]}"; do [ -f "${a#*|}/install.env" ] && envs+=("$a"); done
+	local envs=() a
+	for a in "${autos[@]}"; do [ -f "${a#*|}/install.env" ] && envs+=("$a"); done
 	for a in "${envs[@]:1}"; do
 		cmp -s "${envs[0]#*|}/install.env" "${a#*|}/install.env" || {
 			AUTO=1; fail "Two THICKET-AUTO folders with different install.env: on ${envs[0]%%|*} and ${a%%|*}. Remove one."; }
 	done
 	[ ${#envs[@]} -gt 0 ] && AUTODIR=${envs[0]#*|}
 	say "THICKET-AUTO folder: $AUTODIR"
-	if [ -f "$AUTODIR/install.env" ]; then
-		AUTO=1  # set first, so an error here doesn't wait on a dialog
-		while IFS= read -r line || [ -n "$line" ]; do
-			line=${line%$'\r'}
-			case $line in
-				DISK=*) DISK=${line#*=} ;; SERVER=*) SERVER=${line#*=} ;; FINGERPRINT=*) FINGERPRINT=${line#*=} ;;
-				LAN=*) LAN=${line#*=} ;; SITE_SHARE=*) SITE_SHARE=${line#*=} ;; AFTER=*) AFTER=${line#*=} ;;
-				WIFI_SSID=*) WIFI_SSID=${line#*=} ;; WIFI_PSK=*) WIFI_PSK=${line#*=} ;;
-				AUTHORIZED_KEYS=*) AUTHORIZED_KEYS=${line#*=} ;;
-				AUTHORIZED_KEYS_GITHUB=*) KEYS_GITHUB=${line#*=} ;;
-				DISPLAY_ROTATION=*) ROTATION=${line#*=} ;;
-				CLAIM_CODE=*) CLAIM_CODE=${line#*=} ;;
-			esac
-		done < "$AUTODIR/install.env"
+}
+read_install_env() {
+	[ -f "$AUTODIR/install.env" ] || return 0
+	AUTO=1  # set first, so an error here doesn't wait on a dialog
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=${line%$'\r'}
+		case $line in
+			DISK=*) DISK=${line#*=} ;; SERVER=*) SERVER=${line#*=} ;; FINGERPRINT=*) FINGERPRINT=${line#*=} ;;
+			LAN=*) LAN=${line#*=} ;; SITE_SHARE=*) SITE_SHARE=${line#*=} ;; AFTER=*) AFTER=${line#*=} ;;
+			WIFI_SSID=*) WIFI_SSID=${line#*=} ;; WIFI_PSK=*) WIFI_PSK=${line#*=} ;;
+			AUTHORIZED_KEYS=*) AUTHORIZED_KEYS=${line#*=} ;;
+			AUTHORIZED_KEYS_GITHUB=*) KEYS_GITHUB=${line#*=} ;;
+			DISPLAY_ROTATION=*) ROTATION=${line#*=} ;;
+			CLAIM_CODE=*) CLAIM_CODE=${line#*=} ;;
+		esac
+	done < "$AUTODIR/install.env"
+}
+# Interactive, when no folder was found (234): pick the drive it's on (mounted read-only and searched), type its
+# path there, look again after plugging a stick in, or go on without one.
+find_screen() {
+	local items c m p name size fs label
+	while :; do
+		items=(rescan "Look again (plug the stick in first)")
+		while read -r name size fs label; do items+=("$name" "$size  $fs  $label"); done < <(all_parts)
+		items+=(skip "Go on without one")
+		c=$(dialog --stdout --title "$TITLE" --menu "No THICKET-AUTO folder was found on a USB stick.\n\nPick the drive it's on, look again, or go on without it." 20 76 10 "${items[@]}") || c=skip
+		case $c in
+			skip) autos=(); return ;;
+			rescan)
+				dialog --title "$TITLE" --infobox "Looking for a THICKET-AUTO folder ..." 5 50
+				udevadm settle -t 10 2>/dev/null; sleep 2; mapfile -t autos < <(find_auto_dirs)
+				[ ${#autos[@]} -gt 0 ] || dialog --title "$TITLE" --msgbox "Still none on the USB sticks. Pick its drive from the list instead." 7 70 ;;
+			*)
+				mapfile -t autos < <(auto_dirs_on "$c")
+				if [ ${#autos[@]} -eq 0 ]; then
+					m=$(mounted_at "$c") || { dialog --title "$TITLE" --msgbox "$c can't be read (its filesystem isn't one the installer knows)." 7 70; continue; }
+					p=$(dialog --stdout --title "$TITLE" --inputbox "No THICKET-AUTO folder at the top of $c or one folder down.\n\nIt's mounted at $m: type the folder's path, or Cancel." 12 76 "$m/") || continue
+					p=${p%/}
+					[ -d "$p" ] && autos=("$c|$p") || dialog --title "$TITLE" --msgbox "There's no folder $p." 7 70
+				fi ;;
+		esac
+		[ ${#autos[@]} -gt 0 ] && return
+	done
+}
+# A USB stick can take some seconds to show up after boot: wait for the disks, and look again for up to 15 s.
+udevadm settle -t 10 2>/dev/null || true
+mapfile -t autos < <(find_auto_dirs)
+if [ ${#autos[@]} -eq 0 ] && [ -z "$DISK" ]; then
+	echo "Looking for a THICKET-AUTO folder ..."
+	for _ in $(seq 15); do sleep 1; mapfile -t autos < <(find_auto_dirs); [ ${#autos[@]} -gt 0 ] && break; done
+fi
+if [ ${#autos[@]} -eq 0 ] && [ "$AUTO" = 0 ]; then
+	find_screen
+	take_autos
+	if [ -f "$AUTODIR/install.env" ] && ! dialog --title "$TITLE" --yesno "$AUTODIR has an install.env.\n\nInstall with its answers (no more questions)?" 10 76; then
+		:  # the questions follow; the folder's SSH keys and claim codes are still offered
+	else
+		read_install_env
 	fi
+else
+	take_autos
+	read_install_env
 fi
 
 # --- SSH keys ----------------------------------------------------------------------------------------------

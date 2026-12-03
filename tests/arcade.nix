@@ -1,12 +1,25 @@
 # The arcade as installed: Thicket-Service in arcade mode with this machine's settings.env, the kiosk running the
 # Thicket app, the app linked to the service, and a .pck in the games folder run by godot-runner as the app does.
 { pkgs, self }:
+let
+  # a FAT USB stick with a THICKET-AUTO folder and a claim code in it, for MEDIA=mount (235)
+  stick = pkgs.runCommand "thicket-test-stick.img" { nativeBuildInputs = [ pkgs.dosfstools pkgs.mtools ]; } ''
+    truncate -s 8M $out
+    mkfs.vfat -n STICK $out
+    mmd -i $out ::/THICKET-AUTO
+    echo thicket-claim-code:dGVzdA== > code
+    mcopy -i $out code ::/THICKET-AUTO/claim-1.code
+  '';
+in
 pkgs.testers.runNixOSTest {
   name = "thicket-arcade";
   nodes.machine = { lib, ... }: {
     imports = with self.nixosModules; [ thicket-service arcade updates machine ../hosts/arcade.nix ];
     thicket.updates.enable = false;  # no internet in tests
     virtualisation = { memorySize = 3072; cores = 2; diskSize = 4096; };
+    virtualisation.qemu.options = [
+      "-device qemu-xhci,id=xhci" "-drive if=none,id=stick,format=raw,readonly=on,file=${stick}" "-device usb-storage,bus=xhci.0,drive=stick"
+    ];
     environment.etc."thicket-os/settings.env" = {
       mode = "0640"; group = "thicket";
       text = ''
@@ -91,6 +104,19 @@ pkgs.testers.runNixOSTest {
         r = ask("quick8", "DISPLAY_ROTATION=right\\n")
         assert r == "ok", r
         machine.succeed("grep -qx 'DISPLAY_ROTATION=right' /etc/thicket-os/settings.env")
+    with subtest("MEDIA=mount: the USB stick, read-only, for the app to choose a claim code from (235)"):
+        r = ask("media1", "MEDIA=mount\\n")
+        assert r == "ok", r
+        machine.succeed("runuser -u arcade -- grep -qx 'thicket-claim-code:dGVzdA==' /run/thicket-os/media/*/THICKET-AUTO/claim-1.code")
+        machine.succeed("findmnt -rno OPTIONS --target /run/thicket-os/media/sda* | grep -q '^ro,.*nosuid,nodev,noexec'")
+        machine.fail("runuser -u arcade -- touch /run/thicket-os/media/sda*/x")
+        r = ask("media2", "MEDIA=mount\\n")  # again: what's mounted stays as it is
+        assert r == "ok", r
+        r = ask("media3", "MEDIA=unmount\\n")
+        assert r == "ok", r
+        machine.fail("ls /run/thicket-os/media/*/THICKET-AUTO")
+        r = ask("media4", "MEDIA=eject\\n")
+        assert r == "error: MEDIA is mount or unmount", r
     with subtest("a request that's a link is dropped unread"):
         machine.succeed("runuser -u arcade -- ln -s /etc/shadow /var/lib/thicket-os/requests/link.req")
         machine.wait_until_succeeds("test ! -e /var/lib/thicket-os/requests/link.req", timeout=30)

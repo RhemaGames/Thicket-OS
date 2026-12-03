@@ -37,6 +37,8 @@ in
   '';
   # quiet, so the installer's screen isn't covered by kernel messages
   boot.kernelParams = [ "quiet" "loglevel=3" ];
+  # sticks for the THICKET-AUTO folder come formatted all ways (234): FAT and ext4 are there already
+  boot.supportedFilesystems = [ "exfat" "ntfs" ];
   networking.wireless.enable = lib.mkForce false;
   networking.networkmanager.enable = true;
 }
