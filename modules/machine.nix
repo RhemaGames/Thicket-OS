@@ -4,7 +4,9 @@
 #   - /etc/thicket-os/claim.code: a claim code from the installer, which the service claims the arcade with (222).
 #   - thicket-os-settings (210): the app (user arcade, group thicket-os-settings) drops KEY=VALUE requests in
 #     /var/lib/thicket-os/requests/<name>.req; this root helper checks each value as the installer does, writes
-#     settings.env (or joins Wi-Fi), applies it, and answers in /var/lib/thicket-os/results/<name>.result
+#     settings.env (or joins Wi-Fi), applies it, and answers in /var/lib/thicket-os/results/<name>.result.
+#     MEDIA=mount (235) mounts the USB sticks read-only under /run/thicket-os/media/<partition> for the app (a claim
+#     code file to choose); MEDIA=unmount takes them away again.
 #     ("ok" or "error: why"). A new server is refused while the arcade is claimed: retire it first.
 { config, lib, pkgs, ... }:
 let
@@ -48,6 +50,32 @@ let
     PATH=${lib.makeBinPath (with pkgs; [ coreutils gnused gnugrep gawk networkmanager systemd util-linux ])}
     valid_host() { [[ $1 =~ ^[A-Za-z0-9.-]+$ ]]; }
 
+    # USB and removable partitions, read-only and nothing run from them, readable by the app (235).
+    media() {
+      local base=/run/thicket-os/media name type fs pk disk m opts t uid gid
+      if [ "$1" = unmount ]; then
+        for m in $base/*; do [ -d "$m" ] || continue; umount "$m" 2>/dev/null; rmdir "$m" 2>/dev/null; done
+        return 0
+      fi
+      mkdir -p $base; chmod 0755 $base
+      udevadm settle -t 5 2>/dev/null || true
+      uid=$(id -u arcade); gid=$(id -g arcade)
+      while read -r name type fs pk; do
+        [ -n "$fs" ] || continue
+        case $type in part) disk=$pk ;; disk) disk=$name ;; *) continue ;; esac
+        [ "$(lsblk -dno TRAN "$disk" 2>/dev/null)" = usb ] || [ "$(lsblk -dno RM "$disk" 2>/dev/null | tr -d ' ')" = 1 ] || continue
+        findmnt -rn --source "$name" >/dev/null 2>&1 && continue  # mounted already
+        m=$base/$(basename "$name"); t=$fs; opts=ro,nosuid,nodev,noexec
+        case $fs in
+          vfat|exfat) opts=$opts,uid=$uid,gid=$gid,fmask=0133,dmask=0022 ;;
+          ntfs) t=ntfs3; opts=$opts,uid=$uid,gid=$gid,fmask=0133,dmask=0022 ;;
+        esac
+        mkdir -p "$m"
+        mount -t "$t" -o "$opts" "$name" "$m" 2>/dev/null || rmdir "$m"
+      done < <(lsblk -lnpo NAME,TYPE,FSTYPE,PKNAME)
+      return 0
+    }
+
     # Checks request file $1 and applies it; prints why not and fails if it can't.
     apply() {
       declare -A want=()
@@ -65,11 +93,17 @@ let
           DISPLAY_ROTATION) [[ $v =~ ^(normal|right|left|inverted)$ ]] || { echo "DISPLAY_ROTATION is normal, right, left or inverted"; return 1; } ;;
           WIFI_SSID) [ ''${#v} -ge 1 ] && [ ''${#v} -le 32 ] || { echo "WIFI_SSID is 1 to 32 characters"; return 1; } ;;
           WIFI_PSK) [ -z "$v" ] || { [ ''${#v} -ge 8 ] && [ ''${#v} -le 63 ]; } || { echo "WIFI_PSK is 8 to 63 characters"; return 1; } ;;
+          MEDIA) [[ $v =~ ^(mount|unmount)$ ]] || { echo "MEDIA is mount or unmount"; return 1; } ;;
           *) echo "$k can't be set here"; return 1 ;;
         esac
         want[$k]=$v
       done < <(head -c 4096 "$1")
       [ ''${#want[@]} -gt 0 ] || { echo "nothing to set"; return 1; }
+      if [ -n "''${want[MEDIA]+x}" ]; then
+        media "''${want[MEDIA]}"
+        unset 'want[MEDIA]'
+        [ ''${#want[@]} -gt 0 ] || return 0
+      fi
 
       local server=0
       for k in SERVER_HOST SERVER_PORT SERVER_FINGERPRINT SERVER_HOST_LAN SITE_SHARE; do [ -n "''${want[$k]+x}" ] && server=1; done
@@ -136,6 +170,7 @@ in
 
     services.cage.program = lib.mkForce "${kiosk}";
     environment.systemPackages = [ rotate pkgs.wlr-randr ];
+    boot.supportedFilesystems = [ "exfat" "ntfs" ];  # USB sticks for MEDIA=mount (235)
 
     systemd.services.thicket-touch = {
       description = "Touch screens turned as the screen is (DISPLAY_ROTATION)";
