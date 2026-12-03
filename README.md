@@ -15,14 +15,27 @@ menu.
    - **which disk** to install on (it will be erased),
    - **Wi-Fi** name and password, if the machine won't have a network cable,
    - **your server's address and fingerprint**, if you run your own server (see Thicket-Service's
-     `doc/arcade-setup.md`); leave them empty to use Rhema Games' network.
-4. It installs (no internet needed for this) and restarts. Take the stick out.
-5. The Thicket app starts and shows its first-time setup: log in with your Dashboard account and claim the
-   machine for your company and location, as in Thicket-Service's `doc/arcade-setup.md`, step 2.
+     `doc/arcade-setup.md`); leave them empty to use Rhema Games' network,
+   - **how the screen is mounted**: landscape, portrait (the monitor turned clockwise or counter-clockwise), or
+     upside down,
+   - **remote access (SSH)**, off unless you give it a key: from a file on a USB stick (`authorized_keys` or a
+     `.pub`), from your GitHub user name (it fetches `github.com/<name>.keys`, so it needs the network), or typed
+     in. It shows each key's fingerprint to confirm, and at the end the machine's own SSH fingerprint, so you can
+     check it the first time you connect,
+   - **a claim code** from Mgr (optional): the machine then claims itself for its company and location when it
+     first starts, with nobody logging in at it.
+4. It installs (no internet needed for this) and restarts. Take the stick out. It also adds a **Thicket-OS** entry
+   at the top of the firmware's boot order, so the machine starts from its disk, not the stick or the network; if
+   the firmware refuses one, it still starts from the disk's fallback path.
+5. With a claim code, the arcade claims itself and is ready. Otherwise the Thicket app shows its first-time setup:
+   log in with your Dashboard account and claim the machine for your company and location, as in
+   Thicket-Service's `doc/arcade-setup.md`, step 2.
 
 ### Many machines
 
-Put a FAT-formatted second USB stick labelled `THICKET-AUTO` next to the installer stick, with `install.env`:
+Mgr's **New arcades** screen writes all of this for you onto a stick. By hand: put a second USB stick (or any
+removable media) next to the installer stick with a folder named `THICKET-AUTO` at its top, or a stick labelled
+`THICKET-AUTO`, holding `install.env`:
 
 ```sh
 DISK=/dev/sda                 # optional: the first disk found otherwise
@@ -33,17 +46,35 @@ SITE_SHARE=true               # optional: share game files with the site's other
 WIFI_SSID=Arcade              # optional
 WIFI_PSK=secret               # optional
 AUTHORIZED_KEYS=ssh-ed25519 AAAA... you@example.com    # optional: SSH keys for root, separated by "|"
+AUTHORIZED_KEYS_GITHUB=you    # optional: GitHub user names whose keys are fetched (needs the network)
+DISPLAY_ROTATION=normal       # optional: normal, right (turned clockwise), left or inverted
+CLAIM_CODE=thicket-claim-code:...   # optional: or claim-*.code files, below
 AFTER=reboot                  # or poweroff
 ```
 
-The installer then asks nothing. Kernel options do the same: `thicket.install=auto thicket.disk=/dev/sda
-thicket.server=HOST:PORT thicket.fingerprint=FP` (and `thicket.lan=`, `thicket.siteshare=1`, `thicket.after=`).
+The installer then asks nothing. Also read from the folder, with or without `install.env` (an interactive install
+offers them): SSH keys in `authorized_keys` and `*.pub`, and claim codes in `claim.code` or `claim-1.code`,
+`claim-2.code`, .... Each machine takes the first unused code and renames it `.used`, so one stick sets up as many
+machines as it has codes (on a read-only stick, one). If two sticks have different `install.env`, the installer
+stops and says which. Kernel options do the same: `thicket.install=auto thicket.disk=/dev/sda
+thicket.server=HOST:PORT thicket.fingerprint=FP` (and `thicket.lan=`, `thicket.siteshare=1`, `thicket.after=`,
+`thicket.rotation=`).
 
 ## On the machine
 
 - **Its settings** are in `/etc/thicket-os/settings.env` (`SERVER_HOST`, `SERVER_PORT`, `SERVER_FINGERPRINT`,
-  `SERVER_HOST_LAN`, `SITE_SHARE`); edit it and `systemctl restart thicket-service`. Every arcade runs the same
-  system, so these stay through updates.
+  `SERVER_HOST_LAN`, `SITE_SHARE`, `DISPLAY_ROTATION`); edit it and `systemctl restart thicket-service` (or
+  `cage-tty1` for the rotation). Every arcade runs the same system, so these stay through updates.
+- **The arcade app changes them** through `thicket-os-settings`: it drops `KEY=VALUE` lines in
+  `/var/lib/thicket-os/requests/<name>.req` (only the `arcade` user may), and the helper checks each value as the
+  installer does, writes `settings.env` (or joins a Wi-Fi network), applies it, and answers "ok" or "error: why"
+  in `/var/lib/thicket-os/results/<name>.result`. It refuses a new server while the machine is claimed: retire it
+  first (Mgr, or the app's This machine screen).
+- **Screen rotation** turns every screen of the kiosk (`thicket-rotate right`, with `wlr-randr`) and touch screens
+  with it (libinput's calibration matrix). The boot menu and boot messages stay landscape.
+- **A claim code** in `/etc/thicket-os/claim.code` (from the installer) is tried when the arcade first reaches its
+  server; if it's refused (used, expired, or for another company), the app's setup says why and you claim it at the
+  screen as usual.
 - **SSH** is off until `/etc/thicket-os/authorized_keys` has a key (root, keys only).
 - **Updates**: every Sunday at 03:00 (within an hour) it builds the newest Thicket-OS from
   `github:RhemaGames/Thicket-OS#arcade`, and restarts into it only between 03:00 and 05:00. A machine that was off
@@ -76,9 +107,11 @@ network in it). `ci.sh` uses `path:.` so Nix sees them. At a release, set each v
 | `modules/thicket-service.nix` | `services.thicket`: Thicket-Service as an arcade or a server (PostgreSQL), on any NixOS |
 | `modules/arcade.nix` | `thicket.arcade`: the kiosk (cage), sound, joypads, NetworkManager, no console login |
 | `modules/updates.nix` | `thicket.updates`: weekly updates from this flake, rebooting at night |
+| `modules/machine.nix` | `thicket.machine`: `/etc/thicket-os` settings, screen rotation, the claim code, and the settings helper |
+| `branding/` | Rhema Games' logo for the boot menu and splash, rendered from `Logo2.svg` by `render.gd` (Godot) |
 | `hosts/arcade.nix` | the arcade system every machine runs |
 | `installer/` | the installer ISO and `thicket-install` |
-| `tests/` | NixOS VM tests: the arcade (kiosk, app linked, a .pck game) and a server |
+| `tests/` | NixOS VM tests: the arcade (kiosk, app linked, rotation, the settings helper, a .pck game) and a server |
 
 Thicket-Service's VM suite (`tests/vm`, scenario 36) boots this ISO, installs unattended, and checks the arcade
 links to a test server and can be claimed.

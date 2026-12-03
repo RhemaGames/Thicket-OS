@@ -8,8 +8,8 @@ let
       --replace-fail @system@ ${arcadeSystem.config.system.build.toplevel} \
       --replace-fail @version@ ${arcadeSystem.config.services.thicket.package.version}
     wrapProgram $out/bin/thicket-install --prefix PATH : ${lib.makeBinPath (with pkgs; [
-      dialog util-linux gptfdisk parted dosfstools e2fsprogs gawk gnused coreutils systemd
-      nixos-install-tools
+      dialog util-linux gptfdisk parted dosfstools e2fsprogs gawk gnused coreutils diffutils systemd
+      nixos-install-tools openssh curl networkmanager efibootmgr
     ])}
   '';
 in
@@ -19,6 +19,11 @@ in
   image.baseName = lib.mkForce "thicket-os-${arcadeSystem.config.services.thicket.package.version}-x86_64";
   isoImage.volumeID = lib.mkForce "THICKET_OS";
   isoImage.appendToMenuLabel = " Thicket-OS installer";
+  # Rhema Games' logo on the boot menus (BIOS and UEFI), and Thicket-OS in their entries (211)
+  isoImage.splashImage = ../branding/iso-bios.png;
+  isoImage.efiSplashImage = ../branding/iso-efi.png;
+  isoImage.grubTheme = null;
+  system.nixos.distroName = "Thicket-OS";
   # the whole arcade system: nixos-install --system copies it from here
   isoImage.storeContents = [ arcadeSystem.config.system.build.toplevel ];
 
