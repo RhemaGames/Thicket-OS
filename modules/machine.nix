@@ -1,0 +1,165 @@
+# thicket.machine: what a Thicket-OS arcade reads from its own settings (/etc/thicket-os/settings.env), and the one
+# way the arcade app changes them.
+#   - DISPLAY_ROTATION=normal|right|left|inverted turns the kiosk's screens (wlr-randr) and its touch screens (208).
+#   - /etc/thicket-os/claim.code: a claim code from the installer, which the service claims the arcade with (222).
+#   - thicket-os-settings (210): the app (user arcade, group thicket-os-settings) drops KEY=VALUE requests in
+#     /var/lib/thicket-os/requests/<name>.req; this root helper checks each value as the installer does, writes
+#     settings.env (or joins Wi-Fi), applies it, and answers in /var/lib/thicket-os/results/<name>.result
+#     ("ok" or "error: why"). A new server is refused while the arcade is claimed: retire it first.
+{ config, lib, pkgs, ... }:
+let
+  cfg = config.thicket.machine;
+  settings = "/etc/thicket-os/settings.env";
+  # The service's own record of its claim (Thicket-Service 217): COMPANY= is empty while it's unclaimed
+  claimState = "/var/lib/thicket/godot/app_userdata/Thicket-Service/claim_state";
+  dir = "/var/lib/thicket-os";
+  setting = key: ''$(sed -n 's/^${key}=//p' ${settings} 2>/dev/null | tail -1)'';
+
+  # thicket-rotate R: turns every screen of the running kiosk. The kiosk runs it at start; the app may run it
+  # itself to show a change at once.
+  rotate = pkgs.writeShellScriptBin "thicket-rotate" ''
+    case "''${1:-normal}" in right) t=90 ;; left) t=270 ;; inverted) t=180 ;; *) t=normal ;; esac
+    for o in $(${pkgs.wlr-randr}/bin/wlr-randr | ${pkgs.gawk}/bin/awk '/^[^ ]/ { print $1 }'); do
+      ${pkgs.wlr-randr}/bin/wlr-randr --output "$o" --transform "$t"
+    done
+  '';
+  kiosk = pkgs.writeShellScript "thicket-kiosk" ''
+    ${rotate}/bin/thicket-rotate "${setting "DISPLAY_ROTATION"}" || echo "thicket-kiosk: couldn't turn the screen" >&2
+    exec ${config.thicket.arcade.package}/bin/thicket --display-driver wayland --fullscreen
+  '';
+
+  # Touch screens follow the rotation: libinput's calibration matrix, as a udev rule in /run
+  touch = pkgs.writeShellScript "thicket-touch" ''
+    case "${setting "DISPLAY_ROTATION"}" in
+      right) m="0 1 0 -1 0 1" ;; left) m="0 -1 1 1 0 0" ;; inverted) m="-1 0 1 0 -1 1" ;; *) m="" ;;
+    esac
+    mkdir -p /run/udev/rules.d
+    if [ -n "$m" ]; then
+      echo "ENV{ID_INPUT_TOUCHSCREEN}==\"1\", ENV{LIBINPUT_CALIBRATION_MATRIX}=\"$m\"" > /run/udev/rules.d/99-thicket-touch.rules
+    else
+      rm -f /run/udev/rules.d/99-thicket-touch.rules
+    fi
+    udevadm control --reload
+    udevadm trigger --subsystem-match=input --action=change
+  '';
+
+  helper = pkgs.writeShellScript "thicket-os-settings" ''
+    set -u
+    PATH=${lib.makeBinPath (with pkgs; [ coreutils gnused gnugrep gawk networkmanager systemd util-linux ])}
+    valid_host() { [[ $1 =~ ^[A-Za-z0-9.-]+$ ]]; }
+
+    # Checks request file $1 and applies it; prints why not and fails if it can't.
+    apply() {
+      declare -A want=()
+      local line k v
+      while IFS= read -r line || [ -n "$line" ]; do
+        line=''${line%$'\r'}
+        case $line in ""|"#"*) continue ;; *=*) ;; *) echo "not KEY=VALUE: ''${line:0:40}"; return 1 ;; esac
+        k=''${line%%=*}; v=''${line#*=}
+        case $k in
+          SERVER_HOST) [ -z "$v" ] || valid_host "$v" || { echo "SERVER_HOST isn't a host name or address"; return 1; } ;;
+          SERVER_PORT) [[ $v =~ ^[0-9]{1,5}$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 65535 ] || { echo "SERVER_PORT isn't a port"; return 1; } ;;
+          SERVER_FINGERPRINT) [ -z "$v" ] || [[ $v =~ ^[0-9a-fA-F]{64}$ ]] || { echo "SERVER_FINGERPRINT is 64 hex digits"; return 1; } ;;
+          SERVER_HOST_LAN) [ -z "$v" ] || valid_host "$v" || { echo "SERVER_HOST_LAN isn't a host"; return 1; } ;;
+          SITE_SHARE) [[ $v =~ ^(true|false)$ ]] || { echo "SITE_SHARE is true or false"; return 1; } ;;
+          DISPLAY_ROTATION) [[ $v =~ ^(normal|right|left|inverted)$ ]] || { echo "DISPLAY_ROTATION is normal, right, left or inverted"; return 1; } ;;
+          WIFI_SSID) [ ''${#v} -ge 1 ] && [ ''${#v} -le 32 ] || { echo "WIFI_SSID is 1 to 32 characters"; return 1; } ;;
+          WIFI_PSK) [ -z "$v" ] || { [ ''${#v} -ge 8 ] && [ ''${#v} -le 63 ]; } || { echo "WIFI_PSK is 8 to 63 characters"; return 1; } ;;
+          *) echo "$k can't be set here"; return 1 ;;
+        esac
+        want[$k]=$v
+      done < <(head -c 4096 "$1")
+      [ ''${#want[@]} -gt 0 ] || { echo "nothing to set"; return 1; }
+
+      local server=0
+      for k in SERVER_HOST SERVER_PORT SERVER_FINGERPRINT SERVER_HOST_LAN SITE_SHARE; do [ -n "''${want[$k]+x}" ] && server=1; done
+      if [ $server = 1 ]; then
+        [ -f ${claimState} ] || { echo "can't tell whether this arcade is claimed (no claim state yet)"; return 1; }
+        [ -z "$(sed -n 's/^COMPANY=//p' ${claimState})" ] || { echo "this arcade is claimed: retire it before changing its server"; return 1; }
+        local h=''${want[SERVER_HOST]-$(sed -n 's/^SERVER_HOST=//p' ${settings})}
+        local f=''${want[SERVER_FINGERPRINT]-$(sed -n 's/^SERVER_FINGERPRINT=//p' ${settings})}
+        [ -z "$h" ] || [[ $f =~ ^[0-9a-fA-F]{64}$ ]] || { echo "a server needs its fingerprint"; return 1; }
+      fi
+
+      if [ -n "''${want[WIFI_SSID]+x}" ]; then
+        nmcli connection delete thicket-wifi >/dev/null 2>&1 || true
+        if [ -n "''${want[WIFI_PSK]-}" ]; then
+          nmcli connection add type wifi con-name thicket-wifi ssid "''${want[WIFI_SSID]}" wifi-sec.key-mgmt wpa-psk \
+            wifi-sec.psk "''${want[WIFI_PSK]}" connection.autoconnect yes >/dev/null || { echo "couldn't save the Wi-Fi"; return 1; }
+        else
+          nmcli connection add type wifi con-name thicket-wifi ssid "''${want[WIFI_SSID]}" connection.autoconnect yes >/dev/null \
+            || { echo "couldn't save the Wi-Fi"; return 1; }
+        fi
+        nmcli connection up thicket-wifi >/dev/null 2>&1 || { echo "saved, but couldn't join ''${want[WIFI_SSID]} now"; return 1; }
+        unset 'want[WIFI_SSID]' 'want[WIFI_PSK]'
+      fi
+
+      if [ ''${#want[@]} -gt 0 ]; then  # the rest goes in settings.env, replaced in place or added
+        local tmp; tmp=$(mktemp ${settings}.XXXXXX)
+        cp ${settings} "$tmp" 2>/dev/null || : > "$tmp"
+        for k in "''${!want[@]}"; do
+          if grep -q "^$k=" "$tmp"; then
+            awk -v k="$k" -v v="''${want[$k]}" 'index($0, k "=") == 1 { print k "=" v; next } { print }' "$tmp" > "$tmp.n" && mv "$tmp.n" "$tmp"
+          else
+            echo "$k=''${want[$k]}" >> "$tmp"
+          fi
+        done
+        chown root:thicket "$tmp"; chmod 0640 "$tmp"; mv "$tmp" ${settings}
+      fi
+      if [ $server = 1 ]; then systemctl restart thicket-service.service; fi
+      if [ -n "''${want[DISPLAY_ROTATION]+x}" ]; then
+        systemctl restart thicket-touch.service || true
+        local uid; uid=$(id -u arcade)
+        runuser -u arcade -- env XDG_RUNTIME_DIR=/run/user/$uid WAYLAND_DISPLAY=wayland-0 \
+          ${rotate}/bin/thicket-rotate "''${want[DISPLAY_ROTATION]}" >/dev/null 2>&1 || true
+      fi
+    }
+
+    for r in ${dir}/requests/*.req; do
+      [ -e "$r" ] || continue
+      name=$(basename "$r" .req)
+      if [ -L "$r" ] || [ ! -f "$r" ] || ! [[ $name =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then rm -f "$r"; continue; fi
+      if out=$(apply "$r" 2>&1); then res=ok; else res="error: $(echo "$out" | tail -1)"; fi
+      rm -f "$r"
+      echo "$res" > ${dir}/results/$name.result
+      chgrp thicket-os-settings ${dir}/results/$name.result; chmod 0640 ${dir}/results/$name.result
+      echo "$name: $res"
+    done
+  '';
+in
+{
+  options.thicket.machine.enable = lib.mkEnableOption "Thicket-OS's own settings for this arcade (/etc/thicket-os)";
+
+  config = lib.mkIf cfg.enable {
+    services.thicket.settingsFile = settings;
+    services.thicket.extraConfig.Network.CLAIM_CODE_FILE = "/etc/thicket-os/claim.code";
+
+    services.cage.program = lib.mkForce "${kiosk}";
+    environment.systemPackages = [ rotate pkgs.wlr-randr ];
+
+    systemd.services.thicket-touch = {
+      description = "Touch screens turned as the screen is (DISPLAY_ROTATION)";
+      wantedBy = [ "multi-user.target" ];
+      before = [ "cage-tty1.service" ];
+      after = [ "systemd-udevd.service" ];
+      path = [ pkgs.gnused pkgs.coreutils config.systemd.package ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; ExecStart = touch; };
+    };
+
+    users.groups.thicket-os-settings = { };
+    users.users.arcade.extraGroups = [ "thicket-os-settings" ];
+    systemd.tmpfiles.rules = [
+      "d ${dir} 0755 root root -"
+      "d ${dir}/requests 1770 root thicket-os-settings -"
+      "d ${dir}/results 0750 root thicket-os-settings -"
+    ];
+    systemd.paths.thicket-os-settings = {
+      wantedBy = [ "multi-user.target" ];
+      pathConfig = { PathExistsGlob = "${dir}/requests/*.req"; MakeDirectory = false; };
+    };
+    systemd.services.thicket-os-settings = {
+      description = "Thicket-OS settings requests from the arcade app";
+      serviceConfig = { Type = "oneshot"; ExecStart = helper; };
+    };
+  };
+}

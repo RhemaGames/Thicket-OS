@@ -1,15 +1,17 @@
 # The arcade machine. Every arcade runs this same system (so the installer copies it from the ISO, offline):
 # drivers for common hardware, the disks found by label, and the machine's own settings read at run time from
 # /etc/thicket-os (written by the installer; root:thicket 0640):
-#   settings.env         SERVER_HOST, SERVER_PORT, SERVER_FINGERPRINT, SERVER_HOST_LAN, SITE_SHARE (KEY=VALUE)
+#   settings.env         SERVER_HOST, SERVER_PORT, SERVER_FINGERPRINT, SERVER_HOST_LAN, SITE_SHARE,
+#                        DISPLAY_ROTATION (KEY=VALUE)
 #   authorized_keys      SSH keys for root; SSH is off while it's empty or missing
+#   claim.code           a claim code the service claims the arcade with on first start (optional)
 { config, lib, pkgs, modulesPath, ... }:
 {
   imports = [ (modulesPath + "/profiles/all-hardware.nix") ];
 
   thicket.arcade.enable = true;
+  thicket.machine.enable = true;  # settings.env, claim.code and the settings helper (modules/machine.nix)
   thicket.updates.enable = lib.mkDefault true;
-  services.thicket.settingsFile = "/etc/thicket-os/settings.env";
 
   networking.hostName = lib.mkOverride 1100 "thicket-arcade";  # below mkDefault, so a test or a machine can name it
   time.timeZone = lib.mkDefault "UTC";
@@ -20,6 +22,42 @@
   fileSystems."/boot" = { device = "/dev/disk/by-label/THICKET-ESP"; fsType = "vfat"; options = [ "umask=0077" ]; };
   boot.loader.grub = { enable = true; efiSupport = true; efiInstallAsRemovable = true; device = "nodev"; };
   boot.loader.timeout = 2;
+
+  # Rhema Games' logo while it starts: on the boot menu and as the boot splash; "Thicket-OS" in the menu (211)
+  system.nixos.distroName = "Thicket-OS";
+  boot.loader.grub.splashImage = ../branding/grub.png;
+  boot.loader.grub.backgroundColor = "#000000";
+  boot.plymouth = {
+    enable = true;
+    theme = "thicket";
+    themePackages = [
+      (pkgs.runCommand "thicket-plymouth" { } ''
+        d=$out/share/plymouth/themes/thicket
+        mkdir -p $d
+        cp ${../branding/logo.png} $d/logo.png
+        cat > $d/thicket.plymouth <<EOF
+        [Plymouth Theme]
+        Name=Thicket-OS
+        Description=Rhema Games' logo on black
+        ModuleName=script
+
+        [script]
+        ImageDir=$d
+        ScriptFile=$d/thicket.script
+        EOF
+        cat > $d/thicket.script <<'EOF'
+        Window.SetBackgroundTopColor(0, 0, 0);
+        Window.SetBackgroundBottomColor(0, 0, 0);
+        logo = Image("logo.png");
+        scale = Math.Min(Window.GetWidth() * 0.5 / logo.GetWidth(), 1);
+        logo = logo.Scale(logo.GetWidth() * scale, logo.GetHeight() * scale);
+        sprite = Sprite(logo);
+        sprite.SetX(Window.GetWidth() / 2 - logo.GetWidth() / 2);
+        sprite.SetY(Window.GetHeight() / 2 - logo.GetHeight() / 2);
+        EOF
+      '')
+    ];
+  };
   zramSwap.enable = true;
 
   # SSH only with keys in /etc/thicket-os/authorized_keys

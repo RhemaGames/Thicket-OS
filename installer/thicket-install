@@ -3,9 +3,18 @@
 # on this ISO onto it (no internet needed), writes the machine's settings, and reboots into the arcade.
 #
 # Unattended (no questions): kernel options thicket.install=auto thicket.disk=/dev/sda [thicket.server=HOST[:PORT]
-# thicket.fingerprint=FP thicket.lan=ADDR thicket.siteshare=1 thicket.after=reboot|poweroff], or a disk labelled
-# THICKET-AUTO holding install.env with DISK=, SERVER=, FINGERPRINT=, LAN=, SITE_SHARE=, AFTER=,
-# WIFI_SSID=, WIFI_PSK= and AUTHORIZED_KEYS= (one line of keys, separated by "|").
+# thicket.fingerprint=FP thicket.lan=ADDR thicket.siteshare=1 thicket.after=reboot|poweroff thicket.rotation=R], or
+# an install.env (below) in a THICKET-AUTO folder.
+#
+# A THICKET-AUTO folder is a partition labelled THICKET-AUTO, or a folder named THICKET-AUTO (any letter case) at the
+# top of any partition on removable or USB media (not this installer's own stick). It may hold:
+#   install.env        DISK=, SERVER=, FINGERPRINT=, LAN=, SITE_SHARE=, AFTER=, WIFI_SSID=, WIFI_PSK=,
+#                      DISPLAY_ROTATION=, AUTHORIZED_KEYS= (one line of keys, separated by "|"),
+#                      AUTHORIZED_KEYS_GITHUB= (GitHub user names, separated by ","), CLAIM_CODE=
+#                      With it the install asks nothing.
+#   authorized_keys, *.pub   SSH keys for root (an interactive install offers them too)
+#   claim.code, claim-*.code claim codes from Mgr (New arcades): the first unused one is used, and renamed
+#                      .used when the media is writable
 set -uo pipefail
 # The ISO logs in as "nixos" (passwordless sudo): partitioning and nixos-install need root
 [ "$(id -u)" = 0 ] || exec sudo env PATH="$PATH" "$0" "$@"
@@ -14,6 +23,8 @@ TITLE="Thicket-OS @version@"
 LOG=/tmp/thicket-install.log
 
 DISK="" SERVER="" FINGERPRINT="" LAN="" SITE_SHARE=false AFTER=reboot WIFI_SSID="" WIFI_PSK="" AUTHORIZED_KEYS="" AUTO=0
+ROTATION=normal KEYS_GITHUB="" CLAIM_CODE="" CODE_FILE="" AUTODIR="" HOSTKEY=""
+KEYS=/tmp/thicket-keys; : > "$KEYS"   # the SSH keys gathered, one per line
 
 # also on the serial port (tests and headless installs read it there)
 serial() { [ -w /dev/ttyS0 ] && echo "$*" > /dev/ttyS0 2>/dev/null || true; }
@@ -41,29 +52,113 @@ for a in $(cat /proc/cmdline); do
 		thicket.lan=*) LAN=${a#*=} ;;
 		thicket.siteshare=1) SITE_SHARE=true ;;
 		thicket.after=*) AFTER=${a#*=} ;;
+		thicket.rotation=*) ROTATION=${a#*=} ;;
 	esac
 done
-if [ -e /dev/disk/by-label/THICKET-AUTO ]; then
-	AUTO=1  # set first, so an error here doesn't wait on a dialog
-	mkdir -p /run/thicket-auto
-	mount -o ro /dev/disk/by-label/THICKET-AUTO /run/thicket-auto 2>>"$LOG" || fail "Can't read the THICKET-AUTO disk"
-	[ -f /run/thicket-auto/install.env ] || fail "The THICKET-AUTO disk has no install.env"
-	if [ -f /run/thicket-auto/install.env ]; then
+# --- THICKET-AUTO folders ----------------------------------------------------------------------------------
+boot_disk() { local s; s=$(findmnt -no SOURCE /iso 2>/dev/null || true); [ -n "$s" ] && lsblk -no PKNAME "$s" 2>/dev/null | head -1; }
+# Every filesystem on removable or USB disks except this installer's own (a partition, or a whole disk without one)
+media_parts() {
+	local skip name type fs pk disk
+	skip=/dev/$(boot_disk || true)
+	lsblk -lnpo NAME,TYPE,FSTYPE,PKNAME | while read -r name type fs pk; do
+		[ -n "$fs" ] || continue
+		case $type in part) disk=$pk ;; disk) disk=$name ;; *) continue ;; esac
+		[ "$disk" = "$skip" ] && continue
+		[ "$(lsblk -dno TRAN "$disk" 2>/dev/null)" = usb ] || [ "$(lsblk -dno RM "$disk" 2>/dev/null | tr -d ' ')" = 1 ] || continue
+		echo "$name"
+	done
+}
+# Mounts each read-only under /run/thicket-media and prints "device|folder" for every THICKET-AUTO folder found.
+find_auto_dirs() {
+	local n=0 p m d
+	for p in $(media_parts | sort -u); do
+		m=/run/thicket-media/$n; n=$((n + 1))
+		mkdir -p "$m"
+		mount -o ro "$p" "$m" 2>>"$LOG" || { rmdir "$m"; continue; }
+		[ "$(lsblk -no LABEL "$p" 2>/dev/null)" = THICKET-AUTO ] && echo "$p|$m"
+		for d in "$m"/*; do
+			[ -d "$d" ] && [ "$(basename "$d" | tr a-z A-Z)" = THICKET-AUTO ] && echo "$p|$d"
+		done
+	done
+}
+mapfile -t autos < <(find_auto_dirs)
+if [ ${#autos[@]} -gt 0 ]; then
+	AUTODIR=${autos[0]#*|}
+	envs=(); for a in "${autos[@]}"; do [ -f "${a#*|}/install.env" ] && envs+=("$a"); done
+	for a in "${envs[@]:1}"; do
+		cmp -s "${envs[0]#*|}/install.env" "${a#*|}/install.env" || {
+			AUTO=1; fail "Two THICKET-AUTO folders with different install.env: on ${envs[0]%%|*} and ${a%%|*}. Remove one."; }
+	done
+	[ ${#envs[@]} -gt 0 ] && AUTODIR=${envs[0]#*|}
+	say "THICKET-AUTO folder: $AUTODIR"
+	if [ -f "$AUTODIR/install.env" ]; then
+		AUTO=1  # set first, so an error here doesn't wait on a dialog
 		while IFS= read -r line || [ -n "$line" ]; do
+			line=${line%$'\r'}
 			case $line in
 				DISK=*) DISK=${line#*=} ;; SERVER=*) SERVER=${line#*=} ;; FINGERPRINT=*) FINGERPRINT=${line#*=} ;;
 				LAN=*) LAN=${line#*=} ;; SITE_SHARE=*) SITE_SHARE=${line#*=} ;; AFTER=*) AFTER=${line#*=} ;;
 				WIFI_SSID=*) WIFI_SSID=${line#*=} ;; WIFI_PSK=*) WIFI_PSK=${line#*=} ;;
 				AUTHORIZED_KEYS=*) AUTHORIZED_KEYS=${line#*=} ;;
+				AUTHORIZED_KEYS_GITHUB=*) KEYS_GITHUB=${line#*=} ;;
+				DISPLAY_ROTATION=*) ROTATION=${line#*=} ;;
+				CLAIM_CODE=*) CLAIM_CODE=${line#*=} ;;
 			esac
-		done < /run/thicket-auto/install.env
+		done < "$AUTODIR/install.env"
 	fi
 fi
 
+# --- SSH keys ----------------------------------------------------------------------------------------------
+# Adds the valid keys in file $1 (one per line) to $KEYS; prints how many were new.
+add_keys() {
+	local n=0 line
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=${line%$'\r'}
+		case $line in ''|'#'*) continue ;; esac
+		if ssh-keygen -lf <(echo "$line") >/dev/null 2>&1; then
+			grep -qxF "$line" "$KEYS" || { echo "$line" >> "$KEYS"; n=$((n + 1)); }
+		else
+			echo "not an SSH public key, skipped: ${line:0:40}..." >>"$LOG"
+		fi
+	done < "$1"
+	echo $n
+}
+keys_from_dir() {  # authorized_keys and *.pub at the top of folder $1
+	local f n=0
+	for f in "$1"/authorized_keys "$1"/*.pub; do [ -f "$f" ] && n=$((n + $(add_keys "$f"))); done
+	echo $n
+}
+keys_from_github() {  # GitHub user names in $1, separated by ","
+	local u n=0 t; t=$(mktemp)
+	for u in ${1//,/ }; do
+		[[ $u =~ ^[A-Za-z0-9-]{1,39}$ ]] || { echo "not a GitHub user name: $u" >>"$LOG"; continue; }
+		if curl -fsS --max-time 20 "https://github.com/$u.keys" -o "$t" 2>>"$LOG"; then n=$((n + $(add_keys "$t")))
+		else echo "couldn't fetch GitHub keys for $u" >>"$LOG"; fi
+	done
+	rm -f "$t"; echo $n
+}
+# The network on the installer, for GitHub: a cable comes up by itself, Wi-Fi is joined here.
+net_up() {
+	[ -n "$WIFI_SSID" ] && nmcli dev wifi connect "$WIFI_SSID" password "$WIFI_PSK" >>"$LOG" 2>&1
+	nm-online -q -t 30 >/dev/null 2>&1
+}
+fingerprints() { ssh-keygen -lf "$KEYS" 2>/dev/null | awk '{ $1 = ""; print }' | sed 's/^ //'; }
+valid_rotation() { case $1 in normal|right|left|inverted) return 0 ;; esac; return 1; }
+
+# --- claim codes -------------------------------------------------------------------------------------------
+valid_code() { [[ $1 =~ ^thicket-claim-code:[A-Za-z0-9+/]+=*$ ]]; }
+code_from_dir() {  # the first unused claim code file in folder $1
+	local f
+	for f in "$1"/claim.code "$1"/claim-*.code; do
+		[ -f "$f" ] || continue
+		valid_code "$(tr -d ' \r\n' < "$f")" && { echo "$f"; return; }
+	done
+}
+
 # --- the disks ---------------------------------------------------------------------------------------------
-# Every whole disk except the one this installer runs from (and the THICKET-AUTO one)
-boot_disk() { local s; s=$(findmnt -no SOURCE /iso 2>/dev/null || true); [ -n "$s" ] && lsblk -no PKNAME "$s" 2>/dev/null | head -1; }
-auto_disk() { [ -e /dev/disk/by-label/THICKET-AUTO ] && lsblk -no PKNAME "$(readlink -f /dev/disk/by-label/THICKET-AUTO)" | head -1; }
+# Every whole disk except the one this installer runs from and the one with the THICKET-AUTO folder
+auto_disk() { [ -n "$AUTODIR" ] && lsblk -no PKNAME "$(findmnt -no SOURCE --target "$AUTODIR")" 2>/dev/null | head -1; }
 disks() {
 	local skip1 skip2; skip1=$(boot_disk || true); skip2=$(auto_disk || true)
 	lsblk -dnpo NAME,SIZE,TYPE,RO,MODEL | awk -v a="/dev/$skip1" -v b="/dev/$skip2" \
@@ -96,15 +191,86 @@ if [ "$AUTO" = 0 ]; then
 		valid_fp "$FINGERPRINT" && break
 		dialog --title "$TITLE" --msgbox "A fingerprint is 64 characters, 0-9 and a-f." 7 60
 	done
+
+	ROTATION=$(dialog --stdout --title "$TITLE" --default-item "$ROTATION" --menu "How is the screen mounted?" 13 70 4 \
+		normal "Landscape (as it comes)" \
+		right "Portrait: the monitor turned clockwise" \
+		left "Portrait: the monitor turned counter-clockwise" \
+		inverted "Upside down") || exit 1
+
+	# SSH: off unless keys are given. A THICKET-AUTO folder's keys are offered first.
+	found=0; [ -n "$AUTODIR" ] && found=$(keys_from_dir "$AUTODIR")
+	if [ "$found" -gt 0 ]; then
+		dialog --title "$TITLE" --yesno "Allow remote access (SSH) with the $found key(s) in $AUTODIR?\n\n$(fingerprints)" 16 76 || : > "$KEYS"
+	elif dialog --title "$TITLE" --defaultno --yesno "Allow remote access (SSH) for maintenance?\n\nIt only takes the SSH keys you give now (no passwords)." 10 64; then
+		while :; do
+			src=$(dialog --stdout --title "$TITLE" --menu "Where is your SSH public key?" 13 70 4 \
+				usb "A file on a USB stick (authorized_keys or *.pub)" \
+				github "My GitHub user name (needs the network)" \
+				type "I'll type it in" \
+				none "No SSH after all") || exit 1
+			case $src in
+				usb)
+					n=0; k=0
+					for p in $(media_parts | sort -u); do
+						m=$(findmnt -no TARGET "$p" | head -1)
+						if [ -z "$m" ]; then m=/run/thicket-media/k$k; k=$((k + 1)); mkdir -p "$m"; mount -o ro "$p" "$m" 2>>"$LOG" || continue; fi
+						n=$((n + $(keys_from_dir "$m")))
+						for d in "$m"/*; do [ -d "$d" ] && [ "$(basename "$d" | tr a-z A-Z)" = THICKET-AUTO ] && n=$((n + $(keys_from_dir "$d"))); done
+					done
+					[ "$n" -gt 0 ] || dialog --title "$TITLE" --msgbox "No key found. Put authorized_keys or a .pub file at the top of the stick (or in a THICKET-AUTO folder), plug it in, and try again." 9 70 ;;
+				github)
+					KEYS_GITHUB=$(dialog --stdout --title "$TITLE" --inputbox "GitHub user name (several: separate them with commas):" 9 64) || continue
+					dialog --title "$TITLE" --infobox "Connecting and fetching the keys ..." 5 50
+					net_up || { dialog --title "$TITLE" --msgbox "No network: plug in a cable (or check the Wi-Fi) and try again." 8 60; continue; }
+					[ "$(keys_from_github "$KEYS_GITHUB")" -gt 0 ] || dialog --title "$TITLE" --msgbox "No keys found for $KEYS_GITHUB." 7 60 ;;
+				type)
+					k=$(dialog --stdout --title "$TITLE" --inputbox "Paste or type one SSH public key (ssh-ed25519 AAAA... name):" 9 76) || continue
+					echo "$k" > /tmp/typed.pub
+					[ "$(add_keys /tmp/typed.pub)" -gt 0 ] || dialog --title "$TITLE" --msgbox "That isn't an SSH public key." 7 50 ;;
+				none) : > "$KEYS"; break ;;
+			esac
+			[ -s "$KEYS" ] && dialog --title "$TITLE" --yesno "Allow SSH for these keys?\n\n$(fingerprints)\n\n(No: start over)" 16 76 && break
+			: > "$KEYS"
+		done
+	fi
+
+	# A claim code from Mgr: the arcade claims itself for its company and location on first start
+	[ -n "$AUTODIR" ] && CODE_FILE=$(code_from_dir "$AUTODIR")
+	if [ -n "$CODE_FILE" ] && dialog --title "$TITLE" --yesno "Use the claim code $(basename "$CODE_FILE") from $AUTODIR?\n\nThe machine then claims itself for its company and location on first start." 10 76; then
+		CLAIM_CODE=$(tr -d ' \r\n' < "$CODE_FILE")
+	else
+		CODE_FILE=""
+		while :; do
+			CLAIM_CODE=$(dialog --stdout --title "$TITLE" --inputbox "Claim code from Mgr (optional).\n\nLeave it empty to claim the machine at its screen after the install." 11 76) || exit 1
+			CLAIM_CODE=$(tr -d ' \r\n' <<<"$CLAIM_CODE")
+			{ [ -z "$CLAIM_CODE" ] || valid_code "$CLAIM_CODE"; } && break
+			dialog --title "$TITLE" --msgbox "That isn't a claim code (they start thicket-claim-code:)." 7 64
+		done
+	fi
 else
 	say "unattended install"
 	[ -n "$DISK" ] || DISK=$(disks | head -1 | cut -d' ' -f1)
+	if [ -n "$AUTHORIZED_KEYS" ]; then tr '|' '\n' <<<"$AUTHORIZED_KEYS" > /tmp/env.pub; add_keys /tmp/env.pub >/dev/null; fi
+	[ -n "$AUTODIR" ] && keys_from_dir "$AUTODIR" >/dev/null
+	if [ -n "$KEYS_GITHUB" ]; then
+		net_up || fail "No network to fetch the GitHub keys of $KEYS_GITHUB"
+		[ "$(keys_from_github "$KEYS_GITHUB")" -gt 0 ] || fail "No SSH keys found on GitHub for $KEYS_GITHUB"
+	fi
+	if [ -z "$CLAIM_CODE" ] && [ -n "$AUTODIR" ]; then
+		CODE_FILE=$(code_from_dir "$AUTODIR")
+		[ -n "$CODE_FILE" ] && CLAIM_CODE=$(tr -d ' \r\n' < "$CODE_FILE")
+	fi
+	[ -s "$KEYS" ] && say "SSH keys: $(fingerprints | tr '\n' ';')"
+	[ -n "$CLAIM_CODE" ] && say "claim code: ${CODE_FILE:-from install.env}"
 fi
 
 [ -b "$DISK" ] || fail "$DISK isn't a disk"
 [ -z "$SERVER" ] || valid_host "$SERVER" || fail "thicket.server: $SERVER isn't a host"
 [ -z "$SERVER" ] || valid_fp "$FINGERPRINT" || fail "A server needs its fingerprint (64 hex digits)"
 valid_lan "$LAN" || fail "LAN: $LAN isn't a host"
+valid_rotation "$ROTATION" || fail "DISPLAY_ROTATION must be normal, right, left or inverted"
+[ -z "$CLAIM_CODE" ] || valid_code "$CLAIM_CODE" || fail "CLAIM_CODE isn't a claim code"
 case $SITE_SHARE in true|false|1|0) ;; *) fail "SITE_SHARE must be true or false" ;; esac
 [ "$SITE_SHARE" = 1 ] && SITE_SHARE=true; [ "$SITE_SHARE" = 0 ] && SITE_SHARE=false
 SERVER_PORT=63000
@@ -126,6 +292,18 @@ progress() { [ "$AUTO" = 1 ] && say "$2" || dialog --title "$TITLE" --infobox "$
 
 	progress 30 "Copying the arcade system (a few minutes) ..."
 	nixos-install --system "$SYSTEM" --no-root-passwd --no-channel-copy >>"$LOG" 2>&1 || fail "nixos-install failed"
+	# GRUB is on the disk's fallback path (EFI/BOOT/BOOTX64.EFI); a firmware entry for it, first in the boot order,
+	# so the firmware doesn't go by what it remembered from this install (the stick, the DVD, network boot) (226)
+	if [ -d /sys/firmware/efi/efivars ]; then
+		for n in $(efibootmgr 2>/dev/null | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*\? Thicket-OS\b.*/\1/p'); do
+			efibootmgr -q -b "$n" -B >>"$LOG" 2>&1 || true  # an earlier install's entry
+		done
+		if efibootmgr -q -c -d "$DISK" -p 1 -L Thicket-OS -l '\EFI\BOOT\BOOTX64.EFI' >>"$LOG" 2>&1; then
+			say "Boot entry: Thicket-OS, first in the firmware's boot order"
+		else
+			say "warning: the firmware refused a boot entry; it boots from the disk's fallback path instead"
+		fi
+	fi
 
 	progress 90 "Writing this machine's settings ..."
 	install -d -m 0750 /mnt/etc/thicket-os
@@ -136,12 +314,22 @@ SERVER_PORT=$SERVER_PORT
 SERVER_FINGERPRINT=$FINGERPRINT
 SERVER_HOST_LAN=$LAN
 SITE_SHARE=$SITE_SHARE
+DISPLAY_ROTATION=$ROTATION
 EOF
-	: > /mnt/etc/thicket-os/authorized_keys
-	[ -z "$AUTHORIZED_KEYS" ] || tr '|' '\n' <<<"$AUTHORIZED_KEYS" > /mnt/etc/thicket-os/authorized_keys
-	chmod 0640 /mnt/etc/thicket-os/settings.env; chmod 0644 /mnt/etc/thicket-os/authorized_keys
-	nixos-enter --root /mnt -c 'chown root:thicket /etc/thicket-os /etc/thicket-os/settings.env' >>"$LOG" 2>&1 \
+	install -m 0644 "$KEYS" /mnt/etc/thicket-os/authorized_keys
+	chmod 0640 /mnt/etc/thicket-os/settings.env
+	owned="/etc/thicket-os /etc/thicket-os/settings.env"
+	if [ -n "$CLAIM_CODE" ]; then
+		echo "$CLAIM_CODE" > /mnt/etc/thicket-os/claim.code; chmod 0640 /mnt/etc/thicket-os/claim.code
+		owned="$owned /etc/thicket-os/claim.code"
+	fi
+	nixos-enter --root /mnt -c "chown root:thicket $owned" >>"$LOG" 2>&1 \
 		|| fail "Setting the settings' owner failed"
+	if [ -s "$KEYS" ]; then  # the machine's own SSH keys now, so its fingerprint can be shown and checked later
+		ssh-keygen -A -f /mnt >>"$LOG" 2>&1 || fail "Making the machine's SSH keys failed"
+		HOSTKEY=$(ssh-keygen -lf /mnt/etc/ssh/ssh_host_ed25519_key.pub | awk '{ print $2 }')
+		say "SSH host key (ed25519): $HOSTKEY"
+	fi
 	if [ -n "$WIFI_SSID" ]; then
 		install -d -m 0700 /mnt/etc/NetworkManager/system-connections
 		cat > /mnt/etc/NetworkManager/system-connections/wifi.nmconnection <<EOF
@@ -170,11 +358,22 @@ EOF
 	sync; umount -R /mnt
 } 2>>"$LOG"
 
+# A code from a file claims one machine: mark it used where the media can be written (one code per stick if not)
+if [ -n "$CODE_FILE" ]; then
+	m=$(findmnt -no TARGET --target "$CODE_FILE")
+	if mount -o remount,rw "$m" 2>>"$LOG" && mv "$CODE_FILE" "$CODE_FILE.used" 2>>"$LOG"; then
+		say "claim code $(basename "$CODE_FILE") marked used"; sync; mount -o remount,ro "$m" 2>/dev/null || true
+	else
+		say "claim code $(basename "$CODE_FILE") used (the media is read-only: give the next machine another code)"
+	fi
+fi
 say "installed on $DISK"
 serial "THICKET-OS INSTALL DONE"
 if [ "$AUTO" = 1 ]; then
 	[ "$AFTER" = poweroff ] && systemctl poweroff || systemctl reboot
 else
-	dialog --title "$TITLE" --msgbox "Thicket-OS is installed.\n\nRemove the USB stick, then press Enter to restart into the arcade." 9 60
+	ssh_note=""
+	[ -n "$HOSTKEY" ] && ssh_note="\n\nSSH: root@thicket-arcade (or its address), keys only.\nIts host key: $HOSTKEY"
+	dialog --title "$TITLE" --msgbox "Thicket-OS is installed.$ssh_note\n\nRemove the USB stick, then press Enter to restart into the arcade." 14 78
 	systemctl reboot
 fi

@@ -21,8 +21,9 @@
         thicket-service = ./modules/thicket-service.nix;
         arcade = ./modules/arcade.nix;
         updates = ./modules/updates.nix;
+        machine = ./modules/machine.nix;
         default = {
-          imports = [ ./modules/thicket-service.nix ./modules/arcade.nix ./modules/updates.nix ];
+          imports = [ ./modules/thicket-service.nix ./modules/arcade.nix ./modules/updates.nix ./modules/machine.nix ];
           nixpkgs.overlays = [ self.overlays.default ];
         };
       };

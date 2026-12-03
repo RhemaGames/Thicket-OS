@@ -4,7 +4,7 @@
 pkgs.testers.runNixOSTest {
   name = "thicket-arcade";
   nodes.machine = { lib, ... }: {
-    imports = with self.nixosModules; [ thicket-service arcade updates ../hosts/arcade.nix ];
+    imports = with self.nixosModules; [ thicket-service arcade updates machine ../hosts/arcade.nix ];
     thicket.updates.enable = false;  # no internet in tests
     virtualisation = { memorySize = 3072; cores = 2; diskSize = 4096; };
     environment.etc."thicket-os/settings.env" = {
@@ -14,6 +14,7 @@ pkgs.testers.runNixOSTest {
         SERVER_PORT=63000
         SERVER_FINGERPRINT=${lib.fixedWidthString 64 "a" ""}
         SITE_SHARE=true
+        DISPLAY_ROTATION=right
       '';
     };
   };
@@ -39,6 +40,58 @@ pkgs.testers.runNixOSTest {
     with subtest("no login prompt, no SSH without keys"):
         machine.fail("systemctl is-active getty@tty1.service")
         machine.fail("systemctl is-active sshd.service")
+    # 208: the kiosk's screen and touch screens follow DISPLAY_ROTATION
+    wl = "runuser -u arcade -- env XDG_RUNTIME_DIR=/run/user/$(id -u arcade) WAYLAND_DISPLAY=wayland-0 "
+    with subtest("DISPLAY_ROTATION=right: the kiosk's screen is portrait"):
+        machine.wait_until_succeeds(wl + "wlr-randr | grep -q 'Transform: 90'", timeout=60)
+        machine.screenshot("portrait")
+    with subtest("...and touch screens are turned with it"):
+        machine.succeed("grep -q 'LIBINPUT_CALIBRATION_MATRIX}=\"0 1 0 -1 0 1\"' /run/udev/rules.d/99-thicket-touch.rules")
+    with subtest("the installer's claim code file is where the service looks (222)"):
+        machine.succeed("grep -qx 'CLAIM_CODE_FILE=\"/etc/thicket-os/claim.code\"' /run/thicket/thicket.config.s")
+
+    # 210: the settings helper
+    state = "/var/lib/thicket/godot/app_userdata/Thicket-Service/claim_state"
+    def ask(name, text):
+        machine.succeed(f"runuser -u arcade -- sh -c 'printf \"{text}\" > /var/lib/thicket-os/requests/{name}.req'")
+        machine.wait_until_succeeds(f"test -f /var/lib/thicket-os/results/{name}.result", timeout=30)
+        return machine.succeed(f"cat /var/lib/thicket-os/results/{name}.result").strip()
+    with subtest("the app turns the screen through the helper"):
+        r = ask("rot", "DISPLAY_ROTATION=left\\n")
+        assert r == "ok", r
+        machine.succeed("grep -qx 'DISPLAY_ROTATION=left' /etc/thicket-os/settings.env")
+        machine.succeed("stat -c '%U:%G %a' /etc/thicket-os/settings.env | grep -qx 'root:thicket 640'")
+        machine.wait_until_succeeds(wl + "wlr-randr | grep -q 'Transform: 270'", timeout=30)
+    with subtest("a bad value or an unknown key is refused, and nothing changes"):
+        r = ask("bad", "DISPLAY_ROTATION=sideways\\n")
+        assert r.startswith("error: DISPLAY_ROTATION"), r
+        r = ask("key", "SSH=yes\\n")
+        assert r == "error: SSH can't be set here", r
+        machine.succeed("grep -qx 'DISPLAY_ROTATION=left' /etc/thicket-os/settings.env")
+    with subtest("a new server is refused while the arcade is claimed"):
+        machine.succeed(f"install -D -o thicket -g thicket -m 0640 /dev/null {state} && printf 'COMPANY=c1\\nLOCATION=l1\\n' > {state}")
+        r = ask("srv1", "SERVER_HOST=10.0.2.98\\nSERVER_FINGERPRINT=" + "b" * 64 + "\\n")
+        assert r.startswith("error: this arcade is claimed"), r
+        machine.succeed("grep -qx 'SERVER_HOST=10.0.2.99' /etc/thicket-os/settings.env")
+    with subtest("...and taken while it isn't, restarting the service with it"):
+        machine.succeed(f"printf 'COMPANY=\\nLOCATION=\\n' > {state}")
+        r = ask("srv2", "SERVER_HOST=10.0.2.98\\nSERVER_FINGERPRINT=" + "b" * 64 + "\\n")
+        assert r == "ok", r
+        machine.wait_until_succeeds("grep -qx 'SERVER_HOST=\"10.0.2.98\"' /run/thicket/thicket.config.s", timeout=60)
+        r = ask("srv3", "SERVER_HOST=10.0.2.97\\nSERVER_FINGERPRINT=\\n")
+        assert r == "error: a server needs its fingerprint", r
+    with subtest("a request that's a link is dropped unread"):
+        machine.succeed("runuser -u arcade -- ln -s /etc/shadow /var/lib/thicket-os/requests/link.req")
+        machine.wait_until_succeeds("test ! -e /var/lib/thicket-os/requests/link.req", timeout=30)
+        machine.fail("test -e /var/lib/thicket-os/results/link.result")
+    with subtest("only the arcade's group may ask"):
+        machine.fail("runuser -u thicket -- touch /var/lib/thicket-os/requests/x.req")
+
+    # 211: Thicket-OS's name and Rhema Games' logo at boot
+    with subtest("the boot menu and splash are Thicket-OS's"):
+        machine.succeed("grep -q '^NAME=\"\\?Thicket-OS' /etc/os-release")
+        machine.succeed("grep -q 'Theme=thicket' /etc/plymouth/plymouthd.conf")
+
     with subtest("a .pck in the games folder runs with godot-runner"):
         machine.succeed("install -d -o root -g thicket -m 0750 /srv/thicket/games/com.example.t "
                         "&& install -o root -g thicket -m 0640 ${pkgs.thicket-arcade}/lib/thicket-arcade/Thicket.pck /srv/thicket/games/com.example.t/game.pck")
