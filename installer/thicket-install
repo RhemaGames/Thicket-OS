@@ -12,7 +12,8 @@
 # It may hold:
 #   install.env        DISK=, SERVER=, FINGERPRINT=, LAN=, SITE_SHARE=, AFTER=, WIFI_SSID=, WIFI_PSK=,
 #                      DISPLAY_ROTATION=, AUTHORIZED_KEYS= (one line of keys, separated by "|"),
-#                      AUTHORIZED_KEYS_GITHUB= (GitHub user names, separated by ","), CLAIM_CODE=
+#                      AUTHORIZED_KEYS_GITHUB= (GitHub user names, separated by ","), CLAIM_CODE=,
+#                      HOSTNAME= (the arcade's name, a-z, 0-9 and -; 243)
 #                      With it the install asks nothing.
 #   authorized_keys, *.pub   SSH keys for root (an interactive install offers them too)
 #   claim.code, claim-*.code claim codes from Mgr (New arcades): the first unused one is used, and renamed
@@ -25,6 +26,7 @@ TITLE="Thicket-OS @version@"
 LOG=/tmp/thicket-install.log
 
 DISK="" SERVER="" FINGERPRINT="" LAN="" SITE_SHARE=false AFTER=reboot WIFI_SSID="" WIFI_PSK="" AUTHORIZED_KEYS="" AUTO=0
+ARCADE_HOSTNAME=thicket-arcade  # 243 (not HOSTNAME: bash keeps its own)
 ROTATION=normal KEYS_GITHUB="" CLAIM_CODE="" CODE_FILE="" AUTODIR="" HOSTKEY=""
 KEYS=/tmp/thicket-keys; : > "$KEYS"   # the SSH keys gathered, one per line
 
@@ -55,6 +57,7 @@ for a in $(cat /proc/cmdline); do
 		thicket.siteshare=1) SITE_SHARE=true ;;
 		thicket.after=*) AFTER=${a#*=} ;;
 		thicket.rotation=*) ROTATION=${a#*=} ;;
+		thicket.hostname=*) ARCADE_HOSTNAME=${a#*=} ;;
 	esac
 done
 # --- THICKET-AUTO folders ----------------------------------------------------------------------------------
@@ -85,6 +88,7 @@ read_install_env() {
 			AUTHORIZED_KEYS_GITHUB=*) KEYS_GITHUB=${line#*=} ;;
 			DISPLAY_ROTATION=*) ROTATION=${line#*=} ;;
 			CLAIM_CODE=*) CLAIM_CODE=${line#*=} ;;
+			HOSTNAME=*) ARCADE_HOSTNAME=${line#*=} ;;
 		esac
 	done < "$AUTODIR/install.env"
 }
@@ -171,6 +175,7 @@ net_up() {
 	nm-online -q -t 30 >/dev/null 2>&1
 }
 fingerprints() { ssh-keygen -lf "$KEYS" 2>/dev/null | awk '{ $1 = ""; print }' | sed 's/^ //'; }
+valid_hostname() { [[ $1 =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; }
 valid_rotation() { case $1 in normal|right|left|inverted) return 0 ;; esac; return 1; }
 
 # --- claim codes -------------------------------------------------------------------------------------------
@@ -263,6 +268,14 @@ if [ "$AUTO" = 0 ]; then
 		left "Portrait: the monitor turned counter-clockwise" \
 		inverted "Upside down") || exit 1
 
+	# 243: what the arcade is called (Mgr shows it in place of its id; SSH and the router see it too)
+	while :; do
+		ARCADE_HOSTNAME=$(dialog --stdout --title "$TITLE" --inputbox "A name for this arcade, e.g. lobby-left.\n\nLetters a-z, digits and -. It can be changed later, at its setup or from Mgr." 12 70 "$ARCADE_HOSTNAME") || exit 1
+		ARCADE_HOSTNAME=$(tr 'A-Z' 'a-z' <<<"$ARCADE_HOSTNAME" | tr -d ' ')
+		valid_hostname "$ARCADE_HOSTNAME" && break
+		dialog --title "$TITLE" --msgbox "A name is 1 to 63 of a-z, 0-9 and -, not starting or ending with -." 7 70
+	done
+
 	# SSH: off unless keys are given. A THICKET-AUTO folder's keys are offered first.
 	found=0; [ -n "$AUTODIR" ] && found=$(keys_from_dir "$AUTODIR")
 	if [ "$found" -gt 0 ]; then
@@ -333,6 +346,8 @@ fi
 [ -z "$SERVER" ] || valid_host "$SERVER" || fail "thicket.server: $SERVER isn't a host"
 [ -z "$SERVER" ] || valid_fp "$FINGERPRINT" || fail "A server needs its fingerprint (64 hex digits)"
 valid_lan "$LAN" || fail "LAN: $LAN isn't a host"
+valid_hostname "$ARCADE_HOSTNAME" || fail "HOSTNAME must be 1 to 63 of a-z, 0-9 and -, not starting or ending with -"
+say "arcade name: $ARCADE_HOSTNAME"
 valid_rotation "$ROTATION" || fail "DISPLAY_ROTATION must be normal, right, left or inverted"
 [ -z "$CLAIM_CODE" ] || valid_code "$CLAIM_CODE" || fail "CLAIM_CODE isn't a claim code"
 case $SITE_SHARE in true|false|1|0) ;; *) fail "SITE_SHARE must be true or false" ;; esac
@@ -382,8 +397,10 @@ DISPLAY_ROTATION=$ROTATION
 # What the install set, for the arcade's setup screens to skip (242): the Wi-Fi's name ("" for a cable; its
 # password is only in NetworkManager's profile)
 WIFI_SSID=$WIFI_SSID
+HOSTNAME=$ARCADE_HOSTNAME
 INSTALLED=$(date +%s)
 EOF
+	echo "$ARCADE_HOSTNAME" > /mnt/etc/hostname  # the machine's name; the arcade takes it up as its own (243)
 	install -m 0644 "$KEYS" /mnt/etc/thicket-os/authorized_keys
 	chmod 0640 /mnt/etc/thicket-os/settings.env
 	owned="/etc/thicket-os /etc/thicket-os/settings.env"
@@ -442,7 +459,7 @@ if [ "$AUTO" = 1 ]; then
 	[ "$AFTER" = poweroff ] && systemctl poweroff || systemctl reboot
 else
 	ssh_note=""
-	[ -n "$HOSTKEY" ] && ssh_note="\n\nSSH: root@thicket-arcade (or its address), keys only.\nIts host key: $HOSTKEY"
+	[ -n "$HOSTKEY" ] && ssh_note="\n\nSSH: root@$ARCADE_HOSTNAME (or its address), keys only.\nIts host key: $HOSTKEY"
 	dialog --title "$TITLE" --msgbox "Thicket-OS is installed.$ssh_note\n\nRemove the USB stick, then press Enter to restart into the arcade." 14 78
 	systemctl reboot
 fi

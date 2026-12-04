@@ -16,6 +16,7 @@ pkgs.testers.runNixOSTest {
   nodes.machine = { lib, ... }: {
     imports = with self.nixosModules; [ thicket-service arcade updates machine ../hosts/arcade.nix ];
     thicket.updates.enable = false;  # no internet in tests
+    networking.hostName = lib.mkOverride 0 "";  # as an installed arcade: named at runtime (243; the test driver names it too)
     virtualisation = { memorySize = 3072; cores = 2; diskSize = 4096; };
     virtualisation.qemu.options = [
       "-device qemu-xhci,id=xhci" "-drive if=none,id=stick,format=raw,readonly=on,file=${stick}" "-device usb-storage,bus=xhci.0,drive=stick"
@@ -117,6 +118,21 @@ pkgs.testers.runNixOSTest {
         machine.fail("ls /run/thicket-os/media/*/THICKET-AUTO")
         r = ask("media4", "MEDIA=eject\\n")
         assert r == "error: MEDIA is mount or unmount", r
+    with subtest("HOSTNAME: the machine is named, and settings.env says so (243)"):
+        r = ask("host1", "HOSTNAME=lobby-left\\n")
+        assert r == "ok", r
+        machine.succeed("grep -qx lobby-left /etc/hostname && [ \"$(hostname)\" = lobby-left ]")
+        machine.succeed("grep -qx 'HOSTNAME=lobby-left' /etc/thicket-os/settings.env")
+        r = ask("host2", "HOSTNAME=Lobby_Left\\n")
+        assert r.startswith("error: HOSTNAME is 1 to 63"), r
+        machine.succeed("grep -qx lobby-left /etc/hostname")
+    with subtest("...and follows the arcade's own name, from the service's claim state (243)"):
+        machine.succeed(f"printf 'COMPANY=\\nLOCATION=\\nHOSTNAME=bar-left\\n' > {state}")
+        machine.wait_until_succeeds("grep -qx bar-left /etc/hostname && [ \"$(hostname)\" = bar-left ]", timeout=30)
+        machine.succeed("grep -qx 'HOSTNAME=bar-left' /etc/thicket-os/settings.env")
+        machine.succeed(f"printf 'COMPANY=\\nLOCATION=\\nHOSTNAME=Not Valid\\n' > {state}")
+        machine.sleep(3)
+        machine.succeed("grep -qx bar-left /etc/hostname")
     with subtest("a request that's a link is dropped unread"):
         machine.succeed("runuser -u arcade -- ln -s /etc/shadow /var/lib/thicket-os/requests/link.req")
         machine.wait_until_succeeds("test ! -e /var/lib/thicket-os/requests/link.req", timeout=30)

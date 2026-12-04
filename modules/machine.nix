@@ -94,6 +94,7 @@ let
           WIFI_SSID) [ ''${#v} -ge 1 ] && [ ''${#v} -le 32 ] || { echo "WIFI_SSID is 1 to 32 characters"; return 1; } ;;
           WIFI_PSK) [ -z "$v" ] || { [ ''${#v} -ge 8 ] && [ ''${#v} -le 63 ]; } || { echo "WIFI_PSK is 8 to 63 characters"; return 1; } ;;
           MEDIA) [[ $v =~ ^(mount|unmount)$ ]] || { echo "MEDIA is mount or unmount"; return 1; } ;;
+          HOSTNAME) [[ $v =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "HOSTNAME is 1 to 63 of a-z, 0-9 and -, not starting or ending with -"; return 1; } ;;
           *) echo "$k can't be set here"; return 1 ;;
         esac
         want[$k]=$v
@@ -103,6 +104,16 @@ let
         media "''${want[MEDIA]}"
         unset 'want[MEDIA]'
         [ ''${#want[@]} -gt 0 ] || return 0
+      fi
+
+      if [ -n "''${want[HOSTNAME]+x}" ] && [ "''${want[HOSTNAME]}" != "$(cat /etc/hostname 2>/dev/null)" ]; then
+        # 243: the machine's name: /etc/hostname for each boot (NixOS's hostnamed won't write it, and this system
+        # leaves it unmanaged), and the running name now. settings.env keeps it too, for setup.
+        [ ! -L /etc/hostname ] || { echo "this system's hostname is fixed in its configuration"; return 1; }
+        printf '%s\n' "''${want[HOSTNAME]}" > /etc/hostname.new && mv /etc/hostname.new /etc/hostname \
+          || { echo "couldn't write /etc/hostname"; return 1; }
+        hostnamectl set-hostname --transient "''${want[HOSTNAME]}" 2>/dev/null || hostname "''${want[HOSTNAME]}" \
+          || { echo "couldn't set the hostname"; return 1; }
       fi
 
       local server=0
@@ -160,6 +171,16 @@ let
       echo "$name: $res"
     done
   '';
+  # 243: the machine is named as its arcade is. The service writes HOSTNAME= in its claim state (named at setup,
+  # or by a member from Mgr); this asks the helper for it when it differs from the machine's.
+  followName = pkgs.writeShellScript "thicket-hostname" ''
+    PATH=${lib.makeBinPath (with pkgs; [ coreutils gnused systemd ])}
+    h=$(sed -n 's/^HOSTNAME=//p' ${claimState} 2>/dev/null)
+    [[ $h =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || exit 0
+    [ "$h" = "$(cat /etc/hostname 2>/dev/null)" ] && exit 0
+    printf 'HOSTNAME=%s\n' "$h" > ${dir}/requests/thicket-hostname.req
+    chgrp thicket-os-settings ${dir}/requests/thicket-hostname.req
+  '';
 in
 {
   options.thicket.machine.enable = lib.mkEnableOption "Thicket-OS's own settings for this arcade (/etc/thicket-os)";
@@ -191,6 +212,15 @@ in
     systemd.paths.thicket-os-settings = {
       wantedBy = [ "multi-user.target" ];
       pathConfig = { PathExistsGlob = "${dir}/requests/*.req"; MakeDirectory = false; };
+    };
+    systemd.paths.thicket-hostname = {
+      wantedBy = [ "multi-user.target" ];
+      pathConfig.PathChanged = claimState;
+    };
+    systemd.services.thicket-hostname = {
+      description = "The machine named as its arcade is (243)";
+      unitConfig.StartLimitIntervalSec = 0;
+      serviceConfig = { Type = "oneshot"; ExecStart = followName; };
     };
     systemd.services.thicket-os-settings = {
       description = "Thicket-OS settings requests from the arcade app";
