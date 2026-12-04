@@ -13,7 +13,9 @@
   thicket.machine.enable = true;  # settings.env, claim.code and the settings helper (modules/machine.nix)
   thicket.updates.enable = lib.mkDefault true;
 
-  networking.hostName = lib.mkOverride 1100 "thicket-arcade";  # below mkDefault, so a test or a machine can name it
+  # 243: the hostname isn't fixed here, so the machine can be named after its arcade at runtime (/etc/hostname,
+  # written by the installer, then by the settings helper). Below mkDefault, so a test or a machine can still fix it.
+  networking.hostName = lib.mkOverride 1100 "";
   time.timeZone = lib.mkDefault "UTC";
   i18n.defaultLocale = "en_US.UTF-8";
 
