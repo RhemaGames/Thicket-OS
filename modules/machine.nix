@@ -125,7 +125,7 @@ let
             || { echo "couldn't save the Wi-Fi"; return 1; }
         fi
         nmcli connection up thicket-wifi >/dev/null 2>&1 || { echo "saved, but couldn't join ''${want[WIFI_SSID]} now"; return 1; }
-        unset 'want[WIFI_SSID]' 'want[WIFI_PSK]'
+        unset 'want[WIFI_PSK]'  # its name stays, in settings.env, for setup to show (242)
       fi
 
       if [ ''${#want[@]} -gt 0 ]; then  # the rest goes in settings.env, replaced in place or added

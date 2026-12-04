@@ -58,49 +58,7 @@ for a in $(cat /proc/cmdline); do
 	esac
 done
 # --- THICKET-AUTO folders ----------------------------------------------------------------------------------
-boot_disk() { local s; s=$(findmnt -no SOURCE /iso 2>/dev/null || true); [ -n "$s" ] && lsblk -no PKNAME "$s" 2>/dev/null | head -1; }
-# Every filesystem on removable or USB disks except this installer's own (a partition, or a whole disk without one)
-media_parts() {
-	local skip name type fs pk disk
-	skip=/dev/$(boot_disk || true)
-	lsblk -lnpo NAME,TYPE,FSTYPE,PKNAME | while read -r name type fs pk; do
-		[ -n "$fs" ] || continue
-		case $type in part) disk=$pk ;; disk) disk=$name ;; *) continue ;; esac
-		[ "$disk" = "$skip" ] && continue
-		[ "$(lsblk -dno TRAN "$disk" 2>/dev/null)" = usb ] || [ "$(lsblk -dno RM "$disk" 2>/dev/null | tr -d ' ')" = 1 ] || continue
-		echo "$name"
-	done
-}
-# Mounts DEV read-only on DIR (NTFS through the kernel's ntfs3; exFAT and the rest as they are).
-mount_ro() {
-	local fs; fs=$(lsblk -no FSTYPE "$1" 2>/dev/null | head -1)
-	mkdir -p "$2"
-	if [ "$fs" = ntfs ]; then mount -t ntfs3 -o ro "$1" "$2" 2>>"$LOG" || mount -o ro "$1" "$2" 2>>"$LOG"
-	else mount -o ro "$1" "$2" 2>>"$LOG"; fi || { rmdir "$2" 2>/dev/null; return 1; }
-}
-# Where DEV is mounted: mounted read-only under /run/thicket-media/<name> if it isn't yet.
-mounted_at() {
-	local m; m=$(findmnt -no TARGET "$1" 2>/dev/null | head -1)
-	if [ -z "$m" ]; then m=/run/thicket-media/$(basename "$1"); mount_ro "$1" "$m" || return 1; fi
-	echo "$m"
-}
-# "DEV|folder" for each THICKET-AUTO folder on DEV: the partition itself if it's labelled so, or a folder of that
-# name (any letter case) at its top or one folder down (234).
-auto_dirs_on() {
-	local m d
-	m=$(mounted_at "$1") || return 0
-	[ "$(lsblk -no LABEL "$1" 2>/dev/null)" = THICKET-AUTO ] && echo "$1|$m"
-	for d in "$m"/* "$m"/*/*; do
-		[ -d "$d" ] && [ "$(basename "$d" | tr a-z A-Z)" = THICKET-AUTO ] && echo "$1|$d"
-	done
-}
-find_auto_dirs() { local p; for p in $(media_parts | sort -u); do auto_dirs_on "$p"; done; }
-# Every filesystem on any disk but this installer's: "name size fstype label", for picking the folder's drive by hand.
-all_parts() {
-	local skip; skip=/dev/$(boot_disk || true)
-	lsblk -lnpo NAME,TYPE,FSTYPE,PKNAME,SIZE,LABEL | awk -v s="$skip" '$3 != "" && ($2 == "part" || $2 == "disk") && $1 != s && $4 != s && $1 !~ /^\/dev\/(loop|sr|zram)/ {
-		label = ""; for (i = 6; i <= NF; i++) label = label (i > 6 ? " " : "") $i; print $1, $5, $3, label }'
-}
+. @lib@  # the drive and Wi-Fi functions (lib.sh)
 # Uses the folders in autos: the first with an install.env (they must agree), else the first.
 take_autos() {
 	[ ${#autos[@]} -gt 0 ] || return 0
@@ -148,7 +106,7 @@ find_screen() {
 			*)
 				mapfile -t autos < <(auto_dirs_on "$c")
 				if [ ${#autos[@]} -eq 0 ]; then
-					m=$(mounted_at "$c") || { dialog --title "$TITLE" --msgbox "$c can't be read (its filesystem isn't one the installer knows)." 7 70; continue; }
+					m=$(mounted_at "$c") || { dialog --title "$TITLE" --msgbox "Couldn't read $c:\n\n$(cat "$MOUNT_ERROR" 2>/dev/null)" 12 76; continue; }
 					p=$(dialog --stdout --title "$TITLE" --inputbox "No THICKET-AUTO folder at the top of $c or one folder down.\n\nIt's mounted at $m: type the folder's path, or Cancel." 12 76 "$m/") || continue
 					p=${p%/}
 					[ -d "$p" ] && autos=("$c|$p") || dialog --title "$TITLE" --msgbox "There's no folder $p." 7 70
@@ -208,7 +166,8 @@ keys_from_github() {  # GitHub user names in $1, separated by ","
 }
 # The network on the installer, for GitHub: a cable comes up by itself, Wi-Fi is joined here.
 net_up() {
-	[ -n "$WIFI_SSID" ] && nmcli dev wifi connect "$WIFI_SSID" password "$WIFI_PSK" >>"$LOG" 2>&1
+	nm-online -q -t 5 >/dev/null 2>&1 && return 0
+	[ -n "$WIFI_SSID" ] && { wifi_join "$WIFI_SSID" "$WIFI_PSK" >>"$LOG" || return 1; }
 	nm-online -q -t 30 >/dev/null 2>&1
 }
 fingerprints() { ssh-keygen -lf "$KEYS" 2>/dev/null | awk '{ $1 = ""; print }' | sed 's/^ //'; }
@@ -237,6 +196,45 @@ valid_fp() { [[ $1 =~ ^[0-9a-fA-F]{64}$ ]]; }
 valid_host() { [[ $1 =~ ^[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]]; }
 valid_lan() { [ -z "$1" ] || [[ $1 =~ ^[A-Za-z0-9.-]+$ ]]; }
 
+# Interactive Wi-Fi (238): pick a network in reach (or type a hidden one's name), and it's joined now, so a wrong
+# password shows here. Sets WIFI_SSID and WIFI_PSK; false for a network cable instead.
+wifi_screen() {
+	local items c psk out ssid sig sec
+	if [ -z "$(wifi_device)" ]; then
+		dialog --title "$TITLE" --msgbox "No Wi-Fi adapter was found on this machine. Use a network cable." 7 70
+		return 1
+	fi
+	while :; do
+		dialog --title "$TITLE" --infobox "Looking for Wi-Fi networks ..." 5 50
+		items=()
+		while IFS=$'\t' read -r ssid sig sec; do items+=("$ssid" "$sig%  ${sec:-open}"); done < <(wifi_scan)
+		items+=("[other]" "A hidden network: type its name" "[rescan]" "Look again" "[cable]" "No Wi-Fi: use a network cable")
+		c=$(dialog --stdout --title "$TITLE" --menu "Which Wi-Fi network?" 20 76 12 "${items[@]}") || return 1
+		case $c in
+			"[rescan]") continue ;;
+			"[cable]") return 1 ;;
+			"[other]") c=$(dialog --stdout --title "$TITLE" --inputbox "The Wi-Fi network's name:" 8 60) || continue
+				[ -n "$c" ] || continue ;;
+		esac
+		psk=$(dialog --stdout --title "$TITLE" --insecure --passwordbox "Password for $c (empty for an open network):" 9 64) || continue
+		if [ -n "$psk" ] && { [ ${#psk} -lt 8 ] || [ ${#psk} -gt 63 ]; }; then
+			dialog --title "$TITLE" --msgbox "A Wi-Fi password is 8 to 63 characters." 7 50; continue
+		fi
+		dialog --title "$TITLE" --infobox "Joining $c ..." 5 60
+		if out=$(wifi_join "$c" "$psk"); then
+			WIFI_SSID=$c WIFI_PSK=$psk
+			say "Wi-Fi: joined $c"
+			return 0
+		fi
+		c2=$(dialog --stdout --title "$TITLE" --menu "Couldn't join $c:\n\n$out" 14 76 3 \
+			again "Try again" keep "Keep it anyway (the arcade tries again after the install)" cable "Use a network cable") || continue
+		case $c2 in
+			keep) WIFI_SSID=$c WIFI_PSK=$psk; say "Wi-Fi: $c kept without joining ($out)"; return 0 ;;
+			cable) return 1 ;;
+		esac
+	done
+}
+
 # --- questions -------------------------------------------------------------------------------------------
 if [ "$AUTO" = 0 ]; then
 	mapfile -t list < <(disks)
@@ -247,8 +245,7 @@ if [ "$AUTO" = 0 ]; then
 	dialog --title "$TITLE" --defaultno --yesno "Erase $DISK and install Thicket-OS on it?\n\nEverything on $DISK will be lost." 9 60 || exit 1
 
 	if dialog --title "$TITLE" --defaultno --yesno "Will this machine use Wi-Fi?\n\n(Choose No for a network cable.)" 9 60; then
-		WIFI_SSID=$(dialog --stdout --title "$TITLE" --inputbox "Wi-Fi network name:" 8 60) || exit 1
-		WIFI_PSK=$(dialog --stdout --title "$TITLE" --insecure --passwordbox "Wi-Fi password:" 8 60) || exit 1
+		wifi_screen || { WIFI_SSID=""; WIFI_PSK=""; }
 	fi
 
 	while :; do
@@ -279,10 +276,9 @@ if [ "$AUTO" = 0 ]; then
 				none "No SSH after all") || exit 1
 			case $src in
 				usb)
-					n=0; k=0
+					n=0
 					for p in $(media_parts | sort -u); do
-						m=$(findmnt -no TARGET "$p" | head -1)
-						if [ -z "$m" ]; then m=/run/thicket-media/k$k; k=$((k + 1)); mkdir -p "$m"; mount -o ro "$p" "$m" 2>>"$LOG" || continue; fi
+						m=$(mounted_at "$p") || continue
 						n=$((n + $(keys_from_dir "$m")))
 						for d in "$m"/*; do [ -d "$d" ] && [ "$(basename "$d" | tr a-z A-Z)" = THICKET-AUTO ] && n=$((n + $(keys_from_dir "$d"))); done
 					done
@@ -383,6 +379,10 @@ SERVER_FINGERPRINT=$FINGERPRINT
 SERVER_HOST_LAN=$LAN
 SITE_SHARE=$SITE_SHARE
 DISPLAY_ROTATION=$ROTATION
+# What the install set, for the arcade's setup screens to skip (242): the Wi-Fi's name ("" for a cable; its
+# password is only in NetworkManager's profile)
+WIFI_SSID=$WIFI_SSID
+INSTALLED=$(date +%s)
 EOF
 	install -m 0644 "$KEYS" /mnt/etc/thicket-os/authorized_keys
 	chmod 0640 /mnt/etc/thicket-os/settings.env
@@ -400,9 +400,10 @@ EOF
 	fi
 	if [ -n "$WIFI_SSID" ]; then
 		install -d -m 0700 /mnt/etc/NetworkManager/system-connections
-		cat > /mnt/etc/NetworkManager/system-connections/wifi.nmconnection <<EOF
+		# named as the settings helper names it, so a Wi-Fi chosen later in setup replaces it (242)
+		cat > /mnt/etc/NetworkManager/system-connections/thicket-wifi.nmconnection <<EOF
 [connection]
-id=$WIFI_SSID
+id=thicket-wifi
 type=wifi
 autoconnect=true
 
@@ -420,7 +421,7 @@ method=auto
 [ipv6]
 method=auto
 EOF
-		chmod 0600 /mnt/etc/NetworkManager/system-connections/wifi.nmconnection
+		chmod 0600 /mnt/etc/NetworkManager/system-connections/thicket-wifi.nmconnection
 	fi
 	cp "$LOG" /mnt/etc/thicket-os/install.log 2>/dev/null || true
 	sync; umount -R /mnt
