@@ -46,6 +46,7 @@
       checks.${system} = {
         arcade = import ./tests/arcade.nix { inherit pkgs self; };
         server = import ./tests/server.nix { inherit pkgs self; };
+        installer = import ./tests/installer.nix { inherit pkgs self; };
       };
     };
 }
