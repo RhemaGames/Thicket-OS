@@ -71,11 +71,19 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds(f"test -f /var/lib/thicket-os/results/{name}.result", timeout=30)
         return machine.succeed(f"cat /var/lib/thicket-os/results/{name}.result").strip()
     with subtest("the app turns the screen through the helper"):
+        machine.succeed("mkdir -p /boot/grub")  # where an installed arcade's GRUB keeps its environment block (245c)
         r = ask("rot", "DISPLAY_ROTATION=left\\n")
         assert r == "ok", r
         machine.succeed("grep -qx 'DISPLAY_ROTATION=left' /etc/thicket-os/settings.env")
         machine.succeed("stat -c '%U:%G %a' /etc/thicket-os/settings.env | grep -qx 'root:thicket 640'")
         machine.wait_until_succeeds(wl + "wlr-randr | grep -q 'Transform: 270'", timeout=30)
+    with subtest("...and the boot splash with it, from the next boot (245c)"):
+        machine.succeed("grep -qx 'thicket_video=video=panel_orientation=right_side_up' /boot/grub/grubenv")
+        r = ask("rot2", "DISPLAY_ROTATION=normal\\n")
+        assert r == "ok", r
+        machine.fail("grep -q thicket_video /boot/grub/grubenv")
+        r = ask("rot3", "DISPLAY_ROTATION=left\\n")
+        assert r == "ok", r
     with subtest("a bad value or an unknown key is refused, and nothing changes"):
         r = ask("bad", "DISPLAY_ROTATION=sideways\\n")
         assert r.startswith("error: DISPLAY_ROTATION"), r
@@ -129,10 +137,30 @@ pkgs.testers.runNixOSTest {
     with subtest("...and follows the arcade's own name, from the service's claim state (243)"):
         machine.succeed(f"printf 'COMPANY=\\nLOCATION=\\nHOSTNAME=bar-left\\n' > {state}")
         machine.wait_until_succeeds("grep -qx bar-left /etc/hostname && [ \"$(hostname)\" = bar-left ]", timeout=30)
-        machine.succeed("grep -qx 'HOSTNAME=bar-left' /etc/thicket-os/settings.env")
+        machine.wait_until_succeeds("grep -qx 'HOSTNAME=bar-left' /etc/thicket-os/settings.env", timeout=15)  # written just after /etc/hostname
         machine.succeed(f"printf 'COMPANY=\\nLOCATION=\\nHOSTNAME=Not Valid\\n' > {state}")
         machine.sleep(3)
         machine.succeed("grep -qx bar-left /etc/hostname")
+    with subtest("SSH_KEYS: SSH comes on with the keys setup gives, and goes off without (245b)"):
+        machine.succeed("ssh-keygen -q -t ed25519 -N \"\" -C setup-key -f /tmp/k1", "ssh-keygen -q -t ed25519 -N \"\" -C second -f /tmp/k2")
+        k1 = machine.succeed("cat /tmp/k1.pub").strip()
+        k2 = machine.succeed("cat /tmp/k2.pub").strip()
+        r = ask("ssh1", f"SSH_KEYS={k1}|{k2}\\n")
+        assert r == "ok", r
+        machine.succeed("[ $(grep -c . /etc/thicket-os/authorized_keys) = 2 ]", "grep -q setup-key /etc/thicket-os/authorized_keys")
+        machine.succeed("stat -c '%U %a' /etc/thicket-os/authorized_keys | grep -qx 'root 644'")
+        machine.wait_for_unit("sshd.service")
+        # a login with the key is accepted (the session itself is left: root's user manager is slow to start here)
+        machine.execute("timeout 15 ssh -T -o StrictHostKeyChecking=no -o BatchMode=yes -i /tmp/k1 root@localhost true")
+        machine.succeed("journalctl -u sshd --no-pager | grep -q 'Accepted publickey for root'")
+        r = ask("ssh2", "SSH_KEYS=not-a-key AAAA\\n")
+        assert r.startswith("error: not an SSH public key"), r
+        machine.succeed("[ $(grep -c . /etc/thicket-os/authorized_keys) = 2 ]")
+        r = ask("ssh3", "SSH_KEYS=\\n")
+        assert r == "ok", r
+        machine.succeed("! [ -s /etc/thicket-os/authorized_keys ]")
+        machine.wait_until_fails("systemctl is-active sshd.service", timeout=20)
+        machine.fail("grep -q SSH_KEYS /etc/thicket-os/settings.env")
     with subtest("a request that's a link is dropped unread"):
         machine.succeed("runuser -u arcade -- ln -s /etc/shadow /var/lib/thicket-os/requests/link.req")
         machine.wait_until_succeeds("test ! -e /var/lib/thicket-os/requests/link.req", timeout=30)

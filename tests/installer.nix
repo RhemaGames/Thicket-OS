@@ -1,6 +1,8 @@
 # The installer's drive and Wi-Fi functions (installer/lib.sh), on a machine set up like the ISO: NetworkManager
 # lists and joins a simulated Wi-Fi network (mac80211_hwsim and hostapd) and says why it couldn't (238), and a
-# THICKET-AUTO folder one folder down on an exFAT disk is found, or a drive that can't be read says why (239).
+# THICKET-AUTO folder one folder down on an exFAT disk is found, or a drive that can't be read says why (239). A
+# Ventoy stick (244): the ISO a file on the stick's exFAT partition, mapped by device-mapper and mounted on /iso as
+# Ventoy does; the folder beside it is found through a mapping of its own, and the stick is this installer's disk.
 # The ISO itself must keep NetworkManager's wpa_supplicant (238): checked on its config, since a test VM turns Wi-Fi
 # off by itself (qemu-vm.nix), which this machine overrides.
 { pkgs, self }:
@@ -34,10 +36,17 @@ pkgs.testers.runNixOSTest {
       wpa_passphrase=thicket-pass-1
     '';
     virtualisation.emptyDiskImages = [ 64 16 ];  # vdb: an exFAT stick; vdc: no filesystem
-    environment.systemPackages = with pkgs; [ exfatprogs hostapd iw dnsmasq ];
+    # 244: a USB stick (made empty by the test script, in the VM's state folder), for the Ventoy layout
+    virtualisation.qemu.options = [ "-device qemu-xhci,id=xhci"
+      "-drive if=none,id=ventoy,format=raw,file=$TMPDIR/ventoy.img" "-device usb-storage,bus=xhci.0,drive=ventoy,removable=on" ];
+    environment.systemPackages = with pkgs; [ exfatprogs hostapd iw dnsmasq gptfdisk e2fsprogs lvm2 ];
   };
   testScript = ''
     import shlex
+    machine.state_dir.mkdir(parents=True, exist_ok=True)
+    with open(machine.state_dir / "ventoy.img", "wb") as f:
+        f.truncate(256 * 1024 * 1024)
+
     def sh(cmd):
         return "bash -c " + shlex.quote("LOG=/tmp/install.log; . ${../installer/lib.sh}; " + cmd)
 
@@ -74,5 +83,24 @@ pkgs.testers.runNixOSTest {
         machine.fail(sh("mounted_at /dev/vdc"))
         out = machine.succeed("cat /tmp/thicket-mount-error")
         assert out.startswith("/dev/vdc (no filesystem found): "), out
+    with subtest("244: a Ventoy stick: the folder beside the ISO is found, and the stick is the installer's disk"):
+        stick = machine.succeed("lsblk -dnpo NAME,TRAN | awk '$2 == \"usb\" { print $1 }'").strip()
+        assert stick.startswith("/dev/sd"), stick
+        machine.succeed(f"sgdisk -n1:1MiB:+200MiB -t1:0700 {stick}", "udevadm settle",
+                        f"mkfs.exfat -L Ventoy {stick}1", "mkdir -p /v", f"mount {stick}1 /v",
+                        "mkdir /v/THICKET-AUTO", "echo code > /v/THICKET-AUTO/claim-1.code",
+                        "dd if=/dev/zero of=/v/thicket-os.iso bs=1M count=64 status=none", "mkfs.ext4 -q -F /v/thicket-os.iso",
+                        # a mark in the first sector, which ext4 leaves alone: where the file starts on the partition
+                        "printf THICKET-VENTOY-MARK | dd of=/v/thicket-os.iso conv=notrunc status=none", "umount /v")
+        offset = int(machine.succeed(f"grep -obUa THICKET-VENTOY-MARK {stick}1 | head -1 | cut -d: -f1").strip())
+        assert offset % 512 == 0, offset
+        machine.succeed(f"dmsetup create ventoy --readonly --table '0 131072 linear {stick}1 {offset // 512}'",
+                        "mkdir -p /iso", "mount -o ro /dev/mapper/ventoy /iso")
+        out = machine.succeed(sh("boot_disk"))
+        assert out.strip() == stick.removeprefix("/dev/"), out
+        machine.fail(f"mount -o ro {stick}1 /v")  # what the installer met: the partition itself is held
+        out = machine.succeed(sh("find_auto_dirs"))
+        assert out.strip() == f"{stick}1|/run/thicket-media/{stick.removeprefix('/dev/')}1/THICKET-AUTO", out
+        machine.succeed(f"findmnt -no SOURCE,FSTYPE,OPTIONS /run/thicket-media/{stick.removeprefix('/dev/')}1 | grep -E '^/dev/mapper/thicket-sd[a-z]1 +exfat +ro,'")
   '';
 }
