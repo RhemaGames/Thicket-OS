@@ -11,7 +11,7 @@ let
       --replace-fail @version@ ${arcadeSystem.config.services.thicket.package.version}
     wrapProgram $out/bin/thicket-install --prefix PATH : ${lib.makeBinPath (with pkgs; [
       dialog util-linux gptfdisk parted dosfstools e2fsprogs gawk gnused coreutils diffutils systemd
-      nixos-install-tools openssh curl networkmanager efibootmgr
+      nixos-install-tools openssh curl networkmanager efibootmgr lvm2
     ])}
   '';
 in

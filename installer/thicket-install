@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Thicket-OS installer: one screen of questions, then it wipes the chosen disk, copies the arcade system that's
-# on this ISO onto it (no internet needed), writes the machine's settings, and reboots into the arcade.
+# Thicket-OS installer: two questions (245a: the disk, and how the screen is mounted), then it wipes the disk, copies
+# the arcade system that's on this ISO onto it (no internet needed), writes the machine's settings, and reboots into
+# the arcade. The rest (network, server, name, SSH, claiming) is the arcade's own setup, on its screen.
 #
 # Unattended (no questions): kernel options thicket.install=auto thicket.disk=/dev/sda [thicket.server=HOST[:PORT]
 # thicket.fingerprint=FP thicket.lan=ADDR thicket.siteshare=1 thicket.after=reboot|poweroff thicket.rotation=R], or
@@ -8,14 +9,14 @@
 #
 # A THICKET-AUTO folder is a partition labelled THICKET-AUTO, or a folder named THICKET-AUTO (any letter case) at the
 # top of any partition on removable or USB media, or one folder down (not this installer's own stick; FAT, exFAT,
-# NTFS, ext4 ...). If none is found, an interactive install lets you pick the drive it's on, or type its path (234).
+# NTFS, ext4 ...), including the stick a Ventoy-made USB stick boots this ISO from (244).
 # It may hold:
 #   install.env        DISK=, SERVER=, FINGERPRINT=, LAN=, SITE_SHARE=, AFTER=, WIFI_SSID=, WIFI_PSK=,
 #                      DISPLAY_ROTATION=, AUTHORIZED_KEYS= (one line of keys, separated by "|"),
 #                      AUTHORIZED_KEYS_GITHUB= (GitHub user names, separated by ","), CLAIM_CODE=,
 #                      HOSTNAME= (the arcade's name, a-z, 0-9 and -; 243)
 #                      With it the install asks nothing.
-#   authorized_keys, *.pub   SSH keys for root (an interactive install offers them too)
+#   authorized_keys, *.pub   SSH keys for root, with install.env (without it, setup's SSH step offers them, 245b)
 #   claim.code, claim-*.code claim codes from Mgr (New arcades): the first unused one is used, and renamed
 #                      .used when the media is writable
 set -uo pipefail
@@ -92,33 +93,6 @@ read_install_env() {
 		esac
 	done < "$AUTODIR/install.env"
 }
-# Interactive, when no folder was found (234): pick the drive it's on (mounted read-only and searched), type its
-# path there, look again after plugging a stick in, or go on without one.
-find_screen() {
-	local items c m p name size fs label
-	while :; do
-		items=(rescan "Look again (plug the stick in first)")
-		while read -r name size fs label; do items+=("$name" "$size  $fs  $label"); done < <(all_parts)
-		items+=(skip "Go on without one")
-		c=$(dialog --stdout --title "$TITLE" --menu "No THICKET-AUTO folder was found on a USB stick.\n\nPick the drive it's on, look again, or go on without it." 20 76 10 "${items[@]}") || c=skip
-		case $c in
-			skip) autos=(); return ;;
-			rescan)
-				dialog --title "$TITLE" --infobox "Looking for a THICKET-AUTO folder ..." 5 50
-				udevadm settle -t 10 2>/dev/null; sleep 2; mapfile -t autos < <(find_auto_dirs)
-				[ ${#autos[@]} -gt 0 ] || dialog --title "$TITLE" --msgbox "Still none on the USB sticks. Pick its drive from the list instead." 7 70 ;;
-			*)
-				mapfile -t autos < <(auto_dirs_on "$c")
-				if [ ${#autos[@]} -eq 0 ]; then
-					m=$(mounted_at "$c") || { dialog --title "$TITLE" --msgbox "Couldn't read $c:\n\n$(cat "$MOUNT_ERROR" 2>/dev/null)" 12 76; continue; }
-					p=$(dialog --stdout --title "$TITLE" --inputbox "No THICKET-AUTO folder at the top of $c or one folder down.\n\nIt's mounted at $m: type the folder's path, or Cancel." 12 76 "$m/") || continue
-					p=${p%/}
-					[ -d "$p" ] && autos=("$c|$p") || dialog --title "$TITLE" --msgbox "There's no folder $p." 7 70
-				fi ;;
-		esac
-		[ ${#autos[@]} -gt 0 ] && return
-	done
-}
 # A USB stick can take some seconds to show up after boot: wait for the disks, and look again for up to 15 s.
 udevadm settle -t 10 2>/dev/null || true
 mapfile -t autos < <(find_auto_dirs)
@@ -126,18 +100,8 @@ if [ ${#autos[@]} -eq 0 ] && [ -z "$DISK" ]; then
 	echo "Looking for a THICKET-AUTO folder ..."
 	for _ in $(seq 15); do sleep 1; mapfile -t autos < <(find_auto_dirs); [ ${#autos[@]} -gt 0 ] && break; done
 fi
-if [ ${#autos[@]} -eq 0 ] && [ "$AUTO" = 0 ]; then
-	find_screen
-	take_autos
-	if [ -f "$AUTODIR/install.env" ] && ! dialog --title "$TITLE" --yesno "$AUTODIR has an install.env.\n\nInstall with its answers (no more questions)?" 10 76; then
-		:  # the questions follow; the folder's SSH keys and claim codes are still offered
-	else
-		read_install_env
-	fi
-else
-	take_autos
-	read_install_env
-fi
+take_autos
+read_install_env
 
 # --- SSH keys ----------------------------------------------------------------------------------------------
 # Adds the valid keys in file $1 (one per line) to $KEYS; prints how many were new.
@@ -190,58 +154,22 @@ code_from_dir() {  # the first unused claim code file in folder $1
 
 # --- the disks ---------------------------------------------------------------------------------------------
 # Every whole disk except the one this installer runs from and the one with the THICKET-AUTO folder
-auto_disk() { [ -n "$AUTODIR" ] && lsblk -no PKNAME "$(findmnt -no SOURCE --target "$AUTODIR")" 2>/dev/null | head -1; }
+auto_disk() { [ -n "$AUTODIR" ] && disk_of "$(findmnt -no SOURCE --target "$AUTODIR")"; }  # through a mapping too (244)
 disks() {
 	local skip1 skip2; skip1=$(boot_disk || true); skip2=$(auto_disk || true)
 	lsblk -dnpo NAME,SIZE,TYPE,RO,MODEL | awk -v a="/dev/$skip1" -v b="/dev/$skip2" \
-		'$3 == "disk" && $4 == 0 && $1 != a && $1 != b && $1 !~ /^\/dev\/(loop|sr|zram)/ { name = $1; size = $2; $1 = $2 = $3 = $4 = ""; sub(/^ +/, ""); print name, size, ($0 == "" ? "disk" : $0) }'
+		'$3 == "disk" && $4 == 0 && $1 != a && $1 != b && $1 !~ /^\/dev\/(loop|sr|zram|fd)/ && $2 != "0B" { name = $1; size = $2; $1 = $2 = $3 = $4 = ""; sub(/^ +/, ""); print name, size, ($0 == "" ? "disk" : $0) }'
 }
 
 valid_fp() { [[ $1 =~ ^[0-9a-fA-F]{64}$ ]]; }
 valid_host() { [[ $1 =~ ^[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]]; }
 valid_lan() { [ -z "$1" ] || [[ $1 =~ ^[A-Za-z0-9.-]+$ ]]; }
 
-# Interactive Wi-Fi (238): pick a network in reach (or type a hidden one's name), and it's joined now, so a wrong
-# password shows here. Sets WIFI_SSID and WIFI_PSK; false for a network cable instead.
-wifi_screen() {
-	local items c psk out ssid sig sec
-	if [ -z "$(wifi_device)" ]; then
-		dialog --title "$TITLE" --msgbox "No Wi-Fi adapter was found on this machine. Use a network cable." 7 70
-		return 1
-	fi
-	while :; do
-		dialog --title "$TITLE" --infobox "Looking for Wi-Fi networks ..." 5 50
-		items=()
-		while IFS=$'\t' read -r ssid sig sec; do items+=("$ssid" "$sig%  ${sec:-open}"); done < <(wifi_scan)
-		items+=("[other]" "A hidden network: type its name" "[rescan]" "Look again" "[cable]" "No Wi-Fi: use a network cable")
-		c=$(dialog --stdout --title "$TITLE" --menu "Which Wi-Fi network?" 20 76 12 "${items[@]}") || return 1
-		case $c in
-			"[rescan]") continue ;;
-			"[cable]") return 1 ;;
-			"[other]") c=$(dialog --stdout --title "$TITLE" --inputbox "The Wi-Fi network's name:" 8 60) || continue
-				[ -n "$c" ] || continue ;;
-		esac
-		psk=$(dialog --stdout --title "$TITLE" --insecure --passwordbox "Password for $c (empty for an open network):" 9 64) || continue
-		if [ -n "$psk" ] && { [ ${#psk} -lt 8 ] || [ ${#psk} -gt 63 ]; }; then
-			dialog --title "$TITLE" --msgbox "A Wi-Fi password is 8 to 63 characters." 7 50; continue
-		fi
-		dialog --title "$TITLE" --infobox "Joining $c ..." 5 60
-		if out=$(wifi_join "$c" "$psk"); then
-			WIFI_SSID=$c WIFI_PSK=$psk
-			say "Wi-Fi: joined $c"
-			return 0
-		fi
-		c2=$(dialog --stdout --title "$TITLE" --menu "Couldn't join $c:\n\n$out" 14 76 3 \
-			again "Try again" keep "Keep it anyway (the arcade tries again after the install)" cable "Use a network cable") || continue
-		case $c2 in
-			keep) WIFI_SSID=$c WIFI_PSK=$psk; say "Wi-Fi: $c kept without joining ($out)"; return 0 ;;
-			cable) return 1 ;;
-		esac
-	done
-}
-
 # --- questions -------------------------------------------------------------------------------------------
+# Two (245a): the disk, and how the screen is mounted (so the arcade starts upright, its boot logo too: 245c). The
+# network, server, name and SSH are asked by the arcade's setup; a THICKET-AUTO folder's claim code is used as is.
 if [ "$AUTO" = 0 ]; then
+	serial "thicket-install: asking: disk"  # where the questions start (a test answers them on the keyboard)
 	mapfile -t list < <(disks)
 	[ ${#list[@]} -gt 0 ] || fail "No disk to install on was found."
 	items=()
@@ -249,82 +177,14 @@ if [ "$AUTO" = 0 ]; then
 	DISK=$(dialog --stdout --title "$TITLE" --menu "Install the Thicket arcade on which disk?\nEverything on it will be erased." 18 72 8 "${items[@]}") || exit 1
 	dialog --title "$TITLE" --defaultno --yesno "Erase $DISK and install Thicket-OS on it?\n\nEverything on $DISK will be lost." 9 60 || exit 1
 
-	if dialog --title "$TITLE" --defaultno --yesno "Will this machine use Wi-Fi?\n\n(Choose No for a network cable.)" 9 60; then
-		wifi_screen || { WIFI_SSID=""; WIFI_PSK=""; }
-	fi
-
-	while :; do
-		SERVER=$(dialog --stdout --title "$TITLE" --inputbox "Your server's address (host or host:port).\n\nLeave it empty to use Rhema Games' network." 11 70 "$SERVER") || exit 1
-		[ -z "$SERVER" ] && break
-		valid_host "$SERVER" || { dialog --title "$TITLE" --msgbox "That isn't a host name or address." 7 50; continue; }
-		FINGERPRINT=$(dialog --stdout --title "$TITLE" --inputbox "Your server's fingerprint (64 characters, printed when the server was installed):" 10 76 "$FINGERPRINT") || exit 1
-		valid_fp "$FINGERPRINT" && break
-		dialog --title "$TITLE" --msgbox "A fingerprint is 64 characters, 0-9 and a-f." 7 60
-	done
-
 	ROTATION=$(dialog --stdout --title "$TITLE" --default-item "$ROTATION" --menu "How is the screen mounted?" 13 70 4 \
 		normal "Landscape (as it comes)" \
 		right "Portrait: the monitor turned clockwise" \
 		left "Portrait: the monitor turned counter-clockwise" \
 		inverted "Upside down") || exit 1
 
-	# 243: what the arcade is called (Mgr shows it in place of its id; SSH and the router see it too)
-	while :; do
-		ARCADE_HOSTNAME=$(dialog --stdout --title "$TITLE" --inputbox "A name for this arcade, e.g. lobby-left.\n\nLetters a-z, digits and -. It can be changed later, at its setup or from Mgr." 12 70 "$ARCADE_HOSTNAME") || exit 1
-		ARCADE_HOSTNAME=$(tr 'A-Z' 'a-z' <<<"$ARCADE_HOSTNAME" | tr -d ' ')
-		valid_hostname "$ARCADE_HOSTNAME" && break
-		dialog --title "$TITLE" --msgbox "A name is 1 to 63 of a-z, 0-9 and -, not starting or ending with -." 7 70
-	done
-
-	# SSH: off unless keys are given. A THICKET-AUTO folder's keys are offered first.
-	found=0; [ -n "$AUTODIR" ] && found=$(keys_from_dir "$AUTODIR")
-	if [ "$found" -gt 0 ]; then
-		dialog --title "$TITLE" --yesno "Allow remote access (SSH) with the $found key(s) in $AUTODIR?\n\n$(fingerprints)" 16 76 || : > "$KEYS"
-	elif dialog --title "$TITLE" --defaultno --yesno "Allow remote access (SSH) for maintenance?\n\nIt only takes the SSH keys you give now (no passwords)." 10 64; then
-		while :; do
-			src=$(dialog --stdout --title "$TITLE" --menu "Where is your SSH public key?" 13 70 4 \
-				usb "A file on a USB stick (authorized_keys or *.pub)" \
-				github "My GitHub user name (needs the network)" \
-				type "I'll type it in" \
-				none "No SSH after all") || exit 1
-			case $src in
-				usb)
-					n=0
-					for p in $(media_parts | sort -u); do
-						m=$(mounted_at "$p") || continue
-						n=$((n + $(keys_from_dir "$m")))
-						for d in "$m"/*; do [ -d "$d" ] && [ "$(basename "$d" | tr a-z A-Z)" = THICKET-AUTO ] && n=$((n + $(keys_from_dir "$d"))); done
-					done
-					[ "$n" -gt 0 ] || dialog --title "$TITLE" --msgbox "No key found. Put authorized_keys or a .pub file at the top of the stick (or in a THICKET-AUTO folder), plug it in, and try again." 9 70 ;;
-				github)
-					KEYS_GITHUB=$(dialog --stdout --title "$TITLE" --inputbox "GitHub user name (several: separate them with commas):" 9 64) || continue
-					dialog --title "$TITLE" --infobox "Connecting and fetching the keys ..." 5 50
-					net_up || { dialog --title "$TITLE" --msgbox "No network: plug in a cable (or check the Wi-Fi) and try again." 8 60; continue; }
-					[ "$(keys_from_github "$KEYS_GITHUB")" -gt 0 ] || dialog --title "$TITLE" --msgbox "No keys found for $KEYS_GITHUB." 7 60 ;;
-				type)
-					k=$(dialog --stdout --title "$TITLE" --inputbox "Paste or type one SSH public key (ssh-ed25519 AAAA... name):" 9 76) || continue
-					echo "$k" > /tmp/typed.pub
-					[ "$(add_keys /tmp/typed.pub)" -gt 0 ] || dialog --title "$TITLE" --msgbox "That isn't an SSH public key." 7 50 ;;
-				none) : > "$KEYS"; break ;;
-			esac
-			[ -s "$KEYS" ] && dialog --title "$TITLE" --yesno "Allow SSH for these keys?\n\n$(fingerprints)\n\n(No: start over)" 16 76 && break
-			: > "$KEYS"
-		done
-	fi
-
-	# A claim code from Mgr: the arcade claims itself for its company and location on first start
 	[ -n "$AUTODIR" ] && CODE_FILE=$(code_from_dir "$AUTODIR")
-	if [ -n "$CODE_FILE" ] && dialog --title "$TITLE" --yesno "Use the claim code $(basename "$CODE_FILE") from $AUTODIR?\n\nThe machine then claims itself for its company and location on first start." 10 76; then
-		CLAIM_CODE=$(tr -d ' \r\n' < "$CODE_FILE")
-	else
-		CODE_FILE=""
-		while :; do
-			CLAIM_CODE=$(dialog --stdout --title "$TITLE" --inputbox "Claim code from Mgr (optional).\n\nLeave it empty to claim the machine at its screen after the install." 11 76) || exit 1
-			CLAIM_CODE=$(tr -d ' \r\n' <<<"$CLAIM_CODE")
-			{ [ -z "$CLAIM_CODE" ] || valid_code "$CLAIM_CODE"; } && break
-			dialog --title "$TITLE" --msgbox "That isn't a claim code (they start thicket-claim-code:)." 7 64
-		done
-	fi
+	[ -n "$CODE_FILE" ] && CLAIM_CODE=$(tr -d ' \r\n' < "$CODE_FILE") && say "claim code: $CODE_FILE"
 else
 	say "unattended install"
 	[ -n "$DISK" ] || DISK=$(disks | head -1 | cut -d' ' -f1)
@@ -386,20 +246,23 @@ progress() { [ "$AUTO" = 1 ] && say "$2" || dialog --title "$TITLE" --infobox "$
 
 	progress 90 "Writing this machine's settings ..."
 	install -d -m 0750 /mnt/etc/thicket-os
-	cat > /mnt/etc/thicket-os/settings.env <<EOF
-# This arcade's own settings, read by thicket-service at each start (Thicket-OS keeps them across updates).
-SERVER_HOST=$SERVER
-SERVER_PORT=$SERVER_PORT
-SERVER_FINGERPRINT=$FINGERPRINT
-SERVER_HOST_LAN=$LAN
-SITE_SHARE=$SITE_SHARE
-DISPLAY_ROTATION=$ROTATION
-# What the install set, for the arcade's setup screens to skip (242): the Wi-Fi's name ("" for a cable; its
-# password is only in NetworkManager's profile)
-WIFI_SSID=$WIFI_SSID
-HOSTNAME=$ARCADE_HOSTNAME
-INSTALLED=$(date +%s)
-EOF
+	{
+		echo "# This arcade's own settings, read by thicket-service at each start (Thicket-OS keeps them across updates)."
+		echo "DISPLAY_ROTATION=$ROTATION"
+		if [ "$AUTO" = 1 ]; then
+			# what install.env (or the kernel options) answered, for the arcade's setup to skip (242). Interactive
+			# installs leave them out (245a): setup asks for them.
+			echo "SERVER_HOST=$SERVER"
+			echo "SERVER_PORT=$SERVER_PORT"
+			echo "SERVER_FINGERPRINT=$FINGERPRINT"
+			echo "SERVER_HOST_LAN=$LAN"
+			echo "SITE_SHARE=$SITE_SHARE"
+			echo "# the Wi-Fi's name (\"\" for a cable; its password is only in NetworkManager's profile)"
+			echo "WIFI_SSID=$WIFI_SSID"
+			echo "HOSTNAME=$ARCADE_HOSTNAME"
+		fi
+		echo "INSTALLED=$(date +%s)"
+	} > /mnt/etc/thicket-os/settings.env
 	echo "$ARCADE_HOSTNAME" > /mnt/etc/hostname  # the machine's name; the arcade takes it up as its own (243)
 	install -m 0644 "$KEYS" /mnt/etc/thicket-os/authorized_keys
 	chmod 0640 /mnt/etc/thicket-os/settings.env
@@ -408,6 +271,8 @@ EOF
 		echo "$CLAIM_CODE" > /mnt/etc/thicket-os/claim.code; chmod 0640 /mnt/etc/thicket-os/claim.code
 		owned="$owned /etc/thicket-os/claim.code"
 	fi
+	# 245c: the boot splash and console turned as the screen is, from the first boot
+	"$SYSTEM/sw/bin/thicket-boot-rotation" "$ROTATION" /mnt >>"$LOG" 2>&1 || say "warning: the boot splash isn't turned ($ROTATION)"
 	nixos-enter --root /mnt -c "chown root:thicket $owned" >>"$LOG" 2>&1 \
 		|| fail "Setting the settings' owner failed"
 	if [ -s "$KEYS" ]; then  # the machine's own SSH keys now, so its fingerprint can be shown and checked later
@@ -458,8 +323,8 @@ serial "THICKET-OS INSTALL DONE"
 if [ "$AUTO" = 1 ]; then
 	[ "$AFTER" = poweroff ] && systemctl poweroff || systemctl reboot
 else
-	ssh_note=""
-	[ -n "$HOSTKEY" ] && ssh_note="\n\nSSH: root@$ARCADE_HOSTNAME (or its address), keys only.\nIts host key: $HOSTKEY"
-	dialog --title "$TITLE" --msgbox "Thicket-OS is installed.$ssh_note\n\nRemove the USB stick, then press Enter to restart into the arcade." 14 78
+	code_note=""
+	[ -n "$CLAIM_CODE" ] && code_note="\n\nIt claims itself with the claim code from ${CODE_FILE:-the stick} once it's online."
+	dialog --title "$TITLE" --msgbox "Thicket-OS is installed.\n\nRemove the USB stick, then press Enter to restart into the arcade. Its setup, on the screen, connects it (Wi-Fi or cable), names it and sets up SSH.$code_note" 16 78
 	systemctl reboot
 fi

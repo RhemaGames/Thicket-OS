@@ -8,6 +8,9 @@
 #     MEDIA=mount (235) mounts the USB sticks read-only under /run/thicket-os/media/<partition> for the app (a claim
 #     code file to choose); MEDIA=unmount takes them away again.
 #     ("ok" or "error: why"). A new server is refused while the arcade is claimed: retire it first.
+#     SSH_KEYS (245b): the SSH keys root takes, "|" between them; "" turns SSH off.
+#   - The boot splash and console are turned as the screen is (245c): DISPLAY_ROTATION sets the kernel's panel
+#     orientation in GRUB's environment block (thicket-boot-rotation), which every boot entry passes on.
 { config, lib, pkgs, ... }:
 let
   cfg = config.thicket.machine;
@@ -30,6 +33,21 @@ let
     exec ${config.thicket.arcade.package}/bin/thicket --display-driver wayland --fullscreen
   '';
 
+  # thicket-boot-rotation R [ROOT]: the boot splash (Plymouth) and the console turn as the screen is, from the next
+  # boot (245c). Every boot entry passes GRUB's $thicket_video on to the kernel (hosts/arcade.nix); this sets it in
+  # GRUB's environment block. The orientation is the panel's: a monitor turned clockwise has its left side up.
+  bootRotation = pkgs.writeShellScriptBin "thicket-boot-rotation" ''
+    PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.grub2 ]}
+    env=''${2:-}/boot/grub/grubenv
+    [ -d "$(dirname "$env")" ] || { echo "no GRUB here ($(dirname "$env"))" >&2; exit 1; }
+    case "''${1:-normal}" in
+      right) o=left_side_up ;; left) o=right_side_up ;; inverted) o=upside_down ;; normal) o="" ;;
+      *) echo "DISPLAY_ROTATION is normal, right, left or inverted" >&2; exit 1 ;;
+    esac
+    if [ -n "$o" ]; then grub-editenv "$env" set "thicket_video=video=panel_orientation=$o"
+    else grub-editenv "$env" unset thicket_video 2>/dev/null || true; fi
+  '';
+
   # Touch screens follow the rotation: libinput's calibration matrix, as a udev rule in /run
   touch = pkgs.writeShellScript "thicket-touch" ''
     case "${setting "DISPLAY_ROTATION"}" in
@@ -47,8 +65,18 @@ let
 
   helper = pkgs.writeShellScript "thicket-os-settings" ''
     set -u
-    PATH=${lib.makeBinPath (with pkgs; [ coreutils gnused gnugrep gawk networkmanager systemd util-linux ])}
+    PATH=${lib.makeBinPath (with pkgs; [ coreutils gnused gnugrep gawk networkmanager systemd util-linux openssh ])}
     valid_host() { [[ $1 =~ ^[A-Za-z0-9.-]+$ ]]; }
+    # SSH_KEYS (245b): every key, "|" between them, must be an SSH public key ("" is none: SSH off)
+    ssh_keys_ok() {
+      local k n=0
+      while IFS= read -r k || [ -n "$k" ]; do
+        [ -n "$k" ] || continue
+        ssh-keygen -lf <(printf '%s\n' "$k") >/dev/null 2>&1 || { echo "not an SSH public key: ''${k:0:30}..."; return 1; }
+        n=$((n + 1))
+      done < <(printf '%s' "$1" | tr '|' '\n')
+      [ $n -le 20 ] || { echo "at most 20 SSH keys"; return 1; }
+    }
 
     # USB and removable partitions, read-only and nothing run from them, readable by the app (235).
     media() {
@@ -95,6 +123,7 @@ let
           WIFI_PSK) [ -z "$v" ] || { [ ''${#v} -ge 8 ] && [ ''${#v} -le 63 ]; } || { echo "WIFI_PSK is 8 to 63 characters"; return 1; } ;;
           MEDIA) [[ $v =~ ^(mount|unmount)$ ]] || { echo "MEDIA is mount or unmount"; return 1; } ;;
           HOSTNAME) [[ $v =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "HOSTNAME is 1 to 63 of a-z, 0-9 and -, not starting or ending with -"; return 1; } ;;
+          SSH_KEYS) ssh_keys_ok "$v" || return 1 ;;
           *) echo "$k can't be set here"; return 1 ;;
         esac
         want[$k]=$v
@@ -114,6 +143,19 @@ let
           || { echo "couldn't write /etc/hostname"; return 1; }
         hostnamectl set-hostname --transient "''${want[HOSTNAME]}" 2>/dev/null || hostname "''${want[HOSTNAME]}" \
           || { echo "couldn't set the hostname"; return 1; }
+      fi
+
+      if [ -n "''${want[SSH_KEYS]+x}" ]; then
+        # 245b: root's SSH keys; sshd runs only while there's one (hosts/arcade.nix)
+        local tmp; tmp=$(mktemp /etc/thicket-os/authorized_keys.XXXXXX)
+        printf '%s' "''${want[SSH_KEYS]}" | tr '|' '\n' | sed '/^$/d' > "$tmp"
+        chmod 0644 "$tmp"; mv "$tmp" /etc/thicket-os/authorized_keys
+        if [ -s /etc/thicket-os/authorized_keys ]; then
+          systemctl restart sshd.service || { echo "saved the keys, but SSH didn't start"; return 1; }
+        else
+          systemctl stop sshd.service || { echo "removed the keys, but SSH is still running"; return 1; }
+        fi
+        unset 'want[SSH_KEYS]'  # not a setting: authorized_keys is the record
       fi
 
       local server=0
@@ -153,6 +195,7 @@ let
       fi
       if [ $server = 1 ]; then systemctl restart thicket-service.service; fi
       if [ -n "''${want[DISPLAY_ROTATION]+x}" ]; then
+        ${bootRotation}/bin/thicket-boot-rotation "''${want[DISPLAY_ROTATION]}" >&2 || true  # 245c: from the next boot
         systemctl restart thicket-touch.service || true
         local uid; uid=$(id -u arcade)
         runuser -u arcade -- env XDG_RUNTIME_DIR=/run/user/$uid WAYLAND_DISPLAY=wayland-0 \
@@ -190,7 +233,7 @@ in
     services.thicket.extraConfig.Network.CLAIM_CODE_FILE = "/etc/thicket-os/claim.code";
 
     services.cage.program = lib.mkForce "${kiosk}";
-    environment.systemPackages = [ rotate pkgs.wlr-randr ];
+    environment.systemPackages = [ rotate bootRotation pkgs.wlr-randr ];
     boot.supportedFilesystems = [ "exfat" "ntfs" ];  # USB sticks for MEDIA=mount (235)
 
     systemd.services.thicket-touch = {

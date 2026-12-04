@@ -24,6 +24,9 @@
   fileSystems."/boot" = { device = "/dev/disk/by-label/THICKET-ESP"; fsType = "vfat"; options = [ "umask=0077" ]; };
   boot.loader.grub = { enable = true; efiSupport = true; efiInstallAsRemovable = true; device = "nodev"; };
   boot.loader.timeout = 2;
+  # 245c: GRUB's $thicket_video (its environment block, set by thicket-boot-rotation from DISPLAY_ROTATION) goes on
+  # every kernel line: the panel orientation the boot splash and the console are turned by. Unset, it's nothing.
+  boot.kernelParams = [ "\${thicket_video}" ];
 
   # Rhema Games' logo while it starts: on the boot menu and as the boot splash; "Thicket-OS" in the menu (211)
   system.nixos.distroName = "Thicket-OS";

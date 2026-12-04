@@ -11,25 +11,20 @@ menu.
 2. Write it to a USB stick (all its data is lost):
    - Linux: `sudo dd if=thicket-os-*.iso of=/dev/sdX bs=4M status=progress oflag=sync` (`/dev/sdX` is the stick)
    - Windows or macOS: [balenaEtcher](https://etcher.balena.io/) or Rufus (DD mode).
-3. Boot the arcade from the stick (the boot menu key is often F12, F11 or Esc). The installer asks:
+   - Or copy it onto a [Ventoy](https://www.ventoy.net/) stick. A `THICKET-AUTO` folder (below) can then sit on the
+     same stick, next to the ISO.
+3. Boot the arcade from the stick (the boot menu key is often F12, F11 or Esc). The installer asks two things:
    - **which disk** to install on (it will be erased),
-   - **Wi-Fi** name and password, if the machine won't have a network cable,
-   - **your server's address and fingerprint**, if you run your own server (see Thicket-Service's
-     `doc/arcade-setup.md`); leave them empty to use Rhema Games' network,
    - **how the screen is mounted**: landscape, portrait (the monitor turned clockwise or counter-clockwise), or
-     upside down,
-   - **remote access (SSH)**, off unless you give it a key: from a file on a USB stick (`authorized_keys` or a
-     `.pub`), from your GitHub user name (it fetches `github.com/<name>.keys`, so it needs the network), or typed
-     in. It shows each key's fingerprint to confirm, and at the end the machine's own SSH fingerprint, so you can
-     check it the first time you connect,
-   - **a claim code** from Mgr (optional): the machine then claims itself for its company and location when it
-     first starts, with nobody logging in at it.
+     upside down. The boot logo is turned to match from the first start.
 4. It installs (no internet needed for this) and restarts. Take the stick out. It also adds a **Thicket-OS** entry
    at the top of the firmware's boot order, so the machine starts from its disk, not the stick or the network; if
    the firmware refuses one, it still starts from the disk's fallback path.
-5. With a claim code, the arcade claims itself and is ready. Otherwise the Thicket app shows its first-time setup:
-   log in with your Dashboard account and claim the machine for your company and location, as in
-   Thicket-Service's `doc/arcade-setup.md`, step 2.
+5. The Thicket app's setup, on the arcade's screen, asks the rest: the network (Wi-Fi or a cable), the server
+   (Rhema Games' network or your own), remote access (SSH: keys pasted or read from a USB stick; it shows the
+   machine's own SSH fingerprint), and its owner. Log in with your Dashboard account, or use a claim code from Mgr,
+   then pick the company and location, name the arcade and claim it, as in Thicket-Service's
+   `doc/arcade-setup.md`, step 2. A `THICKET-AUTO` folder's claim code is used by itself.
 
 ### Many machines
 
@@ -52,8 +47,8 @@ CLAIM_CODE=thicket-claim-code:...   # optional: or claim-*.code files, below
 AFTER=reboot                  # or poweroff
 ```
 
-The installer then asks nothing. Also read from the folder, with or without `install.env` (an interactive install
-offers them): SSH keys in `authorized_keys` and `*.pub`, and claim codes in `claim.code` or `claim-1.code`,
+The installer then asks nothing, and setup skips what it answered. Also read from the folder: with `install.env`, SSH
+keys in `authorized_keys` and `*.pub`; with or without it, claim codes in `claim.code` or `claim-1.code`,
 `claim-2.code`, .... Each machine takes the first unused code and renames it `.used`, so one stick sets up as many
 machines as it has codes (on a read-only stick, one). If two sticks have different `install.env`, the installer
 stops and says which. Kernel options do the same: `thicket.install=auto thicket.disk=/dev/sda
@@ -71,11 +66,14 @@ thicket.server=HOST:PORT thicket.fingerprint=FP` (and `thicket.lan=`, `thicket.s
   in `/var/lib/thicket-os/results/<name>.result`. It refuses a new server while the machine is claimed: retire it
   first (Mgr, or the app's This machine screen).
 - **Screen rotation** turns every screen of the kiosk (`thicket-rotate right`, with `wlr-randr`) and touch screens
-  with it (libinput's calibration matrix). The boot menu and boot messages stay landscape.
+  with it (libinput's calibration matrix). The boot splash and boot messages turn too, from the next start: the
+  kernel's panel orientation (`video=panel_orientation=...`), kept in GRUB's environment block
+  (`thicket-boot-rotation right`). The boot menu itself stays landscape.
 - **A claim code** in `/etc/thicket-os/claim.code` (from the installer) is tried when the arcade first reaches its
   server; if it's refused (used, expired, or for another company), the app's setup says why and you claim it at the
   screen as usual.
-- **SSH** is off until `/etc/thicket-os/authorized_keys` has a key (root, keys only).
+- **SSH** is off until `/etc/thicket-os/authorized_keys` has a key (root, keys only). Setup's SSH step sets the keys
+  (the helper's `SSH_KEYS`, `|` between keys, empty for none).
 - **Updates**: every Sunday at 03:00 (within an hour) it builds the newest Thicket-OS from
   `github:RhemaGames/Thicket-OS#arcade`, and restarts into it only between 03:00 and 05:00. A machine that was off
   updates when it next starts and restarts into it the next night.
