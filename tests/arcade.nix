@@ -126,6 +126,30 @@ pkgs.testers.runNixOSTest {
         machine.fail("ls /run/thicket-os/media/*/THICKET-AUTO")
         r = ask("media4", "MEDIA=eject\\n")
         assert r == "error: MEDIA is mount or unmount", r
+    with subtest("POWER: a restart is put off 5 s, so the answer gets back; only on its own (294)"):
+        r = ask("pow1", "POWER=restart\\nDISPLAY_ROTATION=right\\n")
+        assert r == "error: POWER goes on its own", r
+        r = ask("pow2", "POWER=explode\\n")
+        assert r == "error: POWER is restart or poweroff", r
+        r = ask("pow3", "POWER=restart\\n")
+        assert r == "ok", r
+        machine.succeed("systemctl list-timers --all | grep -q thicket-power.timer")
+        machine.succeed("systemctl stop thicket-power.timer")  # the test goes on: no restart
+        r = ask("pow4", "POWER=poweroff\\n")
+        assert r == "ok", r
+        machine.succeed("systemctl cat thicket-power.service | grep -q 'systemctl poweroff'")
+        machine.succeed("systemctl stop thicket-power.timer")
+    with subtest("NETWORK_WIRELESS / NETWORK_WIRED: switched, kept, and refused when not on or off (285)"):
+        r = ask("net1", "NETWORK_WIRELESS=off\\n")
+        assert r == "ok", r
+        machine.succeed("nmcli radio wifi | grep -qx disabled")
+        machine.succeed("grep -qx 'NETWORK_WIRELESS=off' /etc/thicket-os/settings.env")
+        r = ask("net2", "NETWORK_WIRELESS=on\\n")
+        assert r == "ok", r
+        machine.succeed("nmcli radio wifi | grep -qx enabled")
+        r = ask("net3", "NETWORK_WIRED=maybe\\n")
+        assert r == "error: NETWORK_WIRED is on or off", r
+        machine.succeed("systemctl is-active thicket-network.service")
     with subtest("HOSTNAME: the machine is named, and settings.env says so (243)"):
         r = ask("host1", "HOSTNAME=lobby-left\\n")
         assert r == "ok", r

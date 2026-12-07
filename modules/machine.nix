@@ -9,6 +9,10 @@
 #     code file to choose); MEDIA=unmount takes them away again.
 #     ("ok" or "error: why"). A new server is refused while the arcade is claimed: retire it first.
 #     SSH_KEYS (245b): the SSH keys root takes, "|" between them; "" turns SSH off.
+#     POWER=restart|poweroff (0.4.0, 294): a console's restart or power off, sent on by the kiosk app; it runs 5 s
+#     later, so the answer gets back first, and only on its own (with no other setting).
+#     NETWORK_WIRED / NETWORK_WIRELESS=on|off (0.4.0, 285): wired network devices or the Wi-Fi radio on or off,
+#     kept in settings.env and set again at each boot (thicket-network).
 #   - The boot splash and console are turned as the screen is (245c): DISPLAY_ROTATION sets the kernel's panel
 #     orientation in GRUB's environment block (thicket-boot-rotation), which every boot entry passes on.
 { config, lib, pkgs, ... }:
@@ -104,6 +108,20 @@ let
       return 0
     }
 
+    # network WIRED WIRELESS: each "on", "off" or "" (as it is). Wired devices are let go of or managed again; the
+    # Wi-Fi radio turned off or on (285).
+    network() {
+      local d
+      if [ -n "$1" ]; then
+        for d in $(nmcli -t -f DEVICE,TYPE device | awk -F: '$2 == "ethernet" { print $1 }'); do
+          if [ "$1" = off ]; then nmcli device disconnect "$d" >/dev/null 2>&1 || true
+          else nmcli device connect "$d" >/dev/null 2>&1 || true; fi
+        done
+      fi
+      if [ -n "$2" ]; then nmcli radio wifi "$2" || { echo "couldn't turn the Wi-Fi $2"; return 1; }; fi
+      return 0
+    }
+
     # Checks request file $1 and applies it; prints why not and fails if it can't.
     apply() {
       declare -A want=()
@@ -124,11 +142,23 @@ let
           MEDIA) [[ $v =~ ^(mount|unmount)$ ]] || { echo "MEDIA is mount or unmount"; return 1; } ;;
           HOSTNAME) [[ $v =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || { echo "HOSTNAME is 1 to 63 of a-z, 0-9 and -, not starting or ending with -"; return 1; } ;;
           SSH_KEYS) ssh_keys_ok "$v" || return 1 ;;
+          POWER) [[ $v =~ ^(restart|poweroff)$ ]] || { echo "POWER is restart or poweroff"; return 1; } ;;
+          NETWORK_WIRED|NETWORK_WIRELESS) [[ $v =~ ^(on|off)$ ]] || { echo "$k is on or off"; return 1; } ;;
           *) echo "$k can't be set here"; return 1 ;;
         esac
         want[$k]=$v
       done < <(head -c 4096 "$1")
       [ ''${#want[@]} -gt 0 ] || { echo "nothing to set"; return 1; }
+      if [ -n "''${want[POWER]+x}" ]; then
+        [ ''${#want[@]} -eq 1 ] || { echo "POWER goes on its own"; return 1; }
+        local verb=reboot; [ "''${want[POWER]}" = poweroff ] && verb=poweroff
+        systemd-run --unit=thicket-power --on-active=5 --timer-property=AccuracySec=1s systemctl "$verb" >/dev/null 2>&1 \
+          || { echo "a restart or power off is already on its way"; return 1; }
+        return 0
+      fi
+      if [ -n "''${want[NETWORK_WIRED]+x}" ] || [ -n "''${want[NETWORK_WIRELESS]+x}" ]; then
+        network "''${want[NETWORK_WIRED]-}" "''${want[NETWORK_WIRELESS]-}" || return 1
+      fi
       if [ -n "''${want[MEDIA]+x}" ]; then
         media "''${want[MEDIA]}"
         unset 'want[MEDIA]'
@@ -203,6 +233,11 @@ let
       fi
     }
 
+    if [ "''${1:-}" = boot ]; then  # thicket-network: the switches as settings.env has them
+      network "${setting "NETWORK_WIRED"}" "${setting "NETWORK_WIRELESS"}"
+      exit 0
+    fi
+
     for r in ${dir}/requests/*.req; do
       [ -e "$r" ] || continue
       name=$(basename "$r" .req)
@@ -264,6 +299,13 @@ in
       description = "The machine named as its arcade is (243)";
       unitConfig.StartLimitIntervalSec = 0;
       serviceConfig = { Type = "oneshot"; ExecStart = followName; };
+    };
+    systemd.services.thicket-network = {
+      description = "Wired network and Wi-Fi on or off, as settings.env has them (285)";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "NetworkManager.service" ];
+      wants = [ "NetworkManager.service" ];
+      serviceConfig = { Type = "oneshot"; RemainAfterExit = true; ExecStart = "${helper} boot"; };
     };
     systemd.services.thicket-os-settings = {
       description = "Thicket-OS settings requests from the arcade app";
