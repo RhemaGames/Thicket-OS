@@ -13,6 +13,8 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "thicket-arcade";
+  # Never the internet: an arcade that can't reach its server tries the live ones, and ci.sh's container has no sandbox
+  defaults.virtualisation.restrictNetwork = true;
   nodes.machine = { lib, ... }: {
     imports = with self.nixosModules; [ thicket-service arcade updates machine ../hosts/arcade.nix ];
     thicket.updates.enable = false;  # no internet in tests
@@ -196,6 +198,11 @@ pkgs.testers.runNixOSTest {
     with subtest("the boot menu and splash are Thicket-OS's"):
         machine.succeed("grep -q '^NAME=\"\\?Thicket-OS' /etc/os-release")
         machine.succeed("grep -q 'Theme=thicket' /etc/plymouth/plymouthd.conf")
+
+    with subtest("the service may install games, and the arcade app may read them"):
+        machine.succeed("pid=$(systemctl show -p MainPID --value thicket-service) && nsenter -t $pid -m -- "
+                        "runuser -u thicket -- mkdir -p -m 0750 /srv/thicket/games/com.example.w")
+        machine.succeed("runuser -u arcade -- ls /srv/thicket/games/com.example.w && rmdir /srv/thicket/games/com.example.w")
 
     with subtest("a .pck in the games folder runs with godot-runner"):
         machine.succeed("install -d -o root -g thicket -m 0750 /srv/thicket/games/com.example.t "

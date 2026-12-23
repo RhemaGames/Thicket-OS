@@ -189,7 +189,7 @@ in
       systemd.tmpfiles.rules = [
         "d /etc/thicket/tls 0750 root thicket -"
         "d /srv/thicket 0750 root thicket -"
-        "d /srv/thicket/games 0750 root thicket -"
+        "d /srv/thicket/games 0750 thicket thicket -"  # the service installs the games turned on for the arcade
       ];
 
       systemd.services.thicket-service = {
@@ -243,6 +243,7 @@ in
           CapabilityBoundingSet = "";
           AmbientCapabilities = "";
           ProtectSystem = "strict";
+          ReadWritePaths = [ "-/srv/thicket/games" ];
           ProtectHome = true;
           PrivateTmp = true;
           PrivateDevices = !arcade;
