@@ -13,6 +13,8 @@ let
 in
 pkgs.testers.runNixOSTest {
   name = "thicket-arcade";
+  # Never the internet: an arcade that can't reach its server tries the live ones, and ci.sh's container has no sandbox
+  defaults.virtualisation.restrictNetwork = true;
   nodes.machine = { lib, ... }: {
     imports = with self.nixosModules; [ thicket-service arcade updates machine ../hosts/arcade.nix ];
     thicket.updates.enable = false;  # no internet in tests

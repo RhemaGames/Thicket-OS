@@ -15,6 +15,8 @@ assert lib.assertMsg (iso.systemd.services ? wpa_supplicant)
 assert lib.assertMsg (iso.boot.supportedFilesystems.exfat or false) "the installer ISO can't read exFAT (239)";
 pkgs.testers.runNixOSTest {
   name = "thicket-installer";
+  # Never the internet: an arcade that can't reach its server tries the live ones, and ci.sh's container has no sandbox
+  defaults.virtualisation.restrictNetwork = true;
   nodes.machine = { lib, pkgs, ... }: {
     boot.kernelModules = [ "mac80211_hwsim" ];  # two radios: wlan0 the access point, wlan1 the installer's
     boot.supportedFilesystems = [ "exfat" "ntfs" ];
