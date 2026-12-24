@@ -41,6 +41,10 @@ pkgs.testers.runNixOSTest {
         machine.succeed("grep -qx 'SERVER_HOST=\"10.0.2.99\"' /run/thicket/thicket.config.s")
         machine.succeed("grep -qx 'SITE_SHARE=true' /run/thicket/thicket.config.s")
         machine.succeed("grep -qx 'BIND=\"127.0.0.1\"' /run/thicket/thicket.config.s")
+    with subtest("the service has its file store: without one no game can come (384)"):
+        machine.wait_until_succeeds("runuser -u thicket -- test -w /var/lib/thicket/storage/files", timeout=60)
+        machine.succeed("runuser -u thicket -- test -w /var/lib/thicket/storage/blocks/partial")
+        machine.fail("journalctl -u thicket-service --no-pager | grep -q 'File storage disabled'")
     with subtest("site share opens UDP 63001"):
         machine.succeed("iptables -S nixos-fw | grep -q 'dport 63001'")
     with subtest("the kiosk runs the Thicket app, linked to the service"):
