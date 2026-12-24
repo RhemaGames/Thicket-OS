@@ -58,7 +58,8 @@ let
       STORAGE_ROOT = "/srv/thicket";
       DATA_ROOT = "/var/lib/thicket";
       GAMES_ROOT = "/srv/thicket/games";
-      FILE_ROOT = ""; BLOCK_ROOT = "";
+      # thicket-setup's defaults: in StateDirectory, the one place besides the games folder the service may write (384)
+      FILE_ROOT = "/var/lib/thicket/storage/files"; BLOCK_ROOT = "/var/lib/thicket/storage/blocks";
       FILE_MAX_SIZE = 0; VIDEO_MAX_SIZE = 104857600; COMPANY_QUOTA = 536870912; USER_QUOTA = 268435456;
       PROFILE_IMAGE_MAX_LOGO = 1048576; PROFILE_IMAGE_MAX_BANNER = 4194304; PROFILE_IMAGE_MAX_BACKGROUND = 8388608;
       FETCH_SOURCES = 3; FILE_GC_DAYS = 90; FILE_SWEEP_TIME = 3600;
