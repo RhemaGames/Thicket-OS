@@ -7,6 +7,7 @@
 #   ./ci.sh iso                           the installer ISO -> result-iso/
 #
 # local/ holds tarballs used instead of the published ones (see README); `path:.` makes nix see them.
+# result-iso/ is hidden from nix: it copies this whole folder into its store at every build, 2 GB an ISO.
 
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -15,7 +16,8 @@ VOLUME=${NIX_VOLUME:-thicket-os-nix}
 kvm=(); [ -e /dev/kvm ] && kvm=(--device /dev/kvm)
 
 nixrun() {
-	docker run --rm "${kvm[@]}" -v "$VOLUME:/nix" -v "$HERE:/src" -w /src \
+	mkdir -p "$HERE/result-iso"  # ours, or docker makes it as root
+	docker run --rm "${kvm[@]}" -v "$VOLUME:/nix" -v "$HERE:/src" --tmpfs /src/result-iso -v "$HERE/result-iso:/out" -w /src \
 		-e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" "$IMAGE" sh -c '
 		set -e
 		mkdir -p /etc/nix
@@ -34,8 +36,8 @@ NIXCONF
 case ${1:-check} in
 	check) nixrun nix flake check -L --keep-going path:. ;;
 	iso)
-		nixrun sh -c 'nix build -L path:.#iso -o /tmp/iso && rm -rf /src/result-iso && mkdir /src/result-iso \
-			&& cp -L /tmp/iso/iso/*.iso /src/result-iso/ && chown -R "$HOST_UID:$HOST_GID" /src/result-iso'
+		nixrun sh -c 'nix build -L path:.#iso -o /tmp/iso && rm -f /out/*.iso \
+			&& cp -L /tmp/iso/iso/*.iso /out/ && chown "$HOST_UID:$HOST_GID" /out/*.iso'
 		ls -la "$HERE/result-iso" ;;
 	*) nixrun nix "$@" ;;
 esac

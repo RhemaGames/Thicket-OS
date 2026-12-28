@@ -1,12 +1,12 @@
 {
   "thicket-service": {
-    "version": "0.4.5",
-    "url": "https://app.rhemagames.com/packages/tarballs/thicket-service-0.4.5-linux-x86_64.tar.gz",
-    "sha256": "5c760df4c443ed4a658a576f7f5c490ec9d33d33444638f672fc32d496ae8c07"
+    "version": "0.4.6",
+    "url": "https://app.rhemagames.com/packages/tarballs/thicket-service-0.4.6-linux-x86_64.tar.gz",
+    "sha256": "573103ce258fae311c48328a1426ae074fdf819bb0ea357d5424463087421eb1"
   },
   "thicket-arcade": {
-    "version": "0.4.5",
-    "url": "https://app.rhemagames.com/packages/tarballs/thicket-arcade-0.4.5-linux-x86_64.tar.gz",
-    "sha256": "636cabea850c96e34750ad46b6770ad775cda2946f7127c50a1933e3d85aee21"
+    "version": "0.4.6",
+    "url": "https://app.rhemagames.com/packages/tarballs/thicket-arcade-0.4.6-linux-x86_64.tar.gz",
+    "sha256": "0ca2a276ee529531f15dc70e8e2d419c42debc90325f0b1190d3d83de98c67e4"
   }
 }
