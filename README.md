@@ -29,7 +29,7 @@ menu.
 ### Many machines
 
 Mgr's **New arcades** screen writes all of this for you onto a stick. By hand: put a second USB stick (or any
-removable media) next to the installer stick with a folder named `THICKET-AUTO` at its top, or a stick labelled
+removable media) next to the installer stick with a folder named `THICKET-AUTO` at its top, or a stick labeled
 `THICKET-AUTO`, holding `install.env`:
 
 ```sh

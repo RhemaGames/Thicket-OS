@@ -34,7 +34,10 @@ NIXCONF
 }
 
 case ${1:-check} in
-	check) nixrun nix flake check -L --keep-going path:. ;;
+	check)  # US spelling first (545)
+		DESIGN=${THICKET_DESIGN:-$HERE/../thicket-design-reference}
+		if [ -f "$DESIGN/tools/spelling.py" ]; then python3 "$DESIGN/tools/spelling.py" "$HERE"; else echo "SKIP  spelling: no thicket-design-reference beside this repository"; fi
+		nixrun nix flake check -L --keep-going path:. ;;
 	iso)
 		nixrun sh -c 'nix build -L path:.#iso -o /tmp/iso && rm -f /out/*.iso \
 			&& cp -L /tmp/iso/iso/*.iso /out/ && chown "$HOST_UID:$HOST_GID" /out/*.iso'
